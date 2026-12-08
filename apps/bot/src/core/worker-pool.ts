@@ -2,13 +2,267 @@ import { WorkerState } from '@jasper/types';
 import { ActivityType, Client, GatewayIntentBits } from 'discord.js';
 
 import { JASPER_WEIGHT } from '../config/afr-config.js';
-import bots from '../config/bots.js';
+import bots, { BotConfig } from '../config/bots.js';
 import { loadEvents } from '../utils/event-loader.js';
 import logger from './logger.js';
 import hookManager from './plugins/hook-manager.js';
 
+export interface LoginBotsOptions {
+    maxAttempts?: number;
+    initialDelayMs?: number;
+    maxDelayMs?: number;
+    workerBackgroundRetryIntervalMs?: number;
+}
+
+const DEFAULT_MAX_LOGIN_ATTEMPTS = 4;
+const DEFAULT_INITIAL_RETRY_DELAY_MS = 5000;
+const DEFAULT_MAX_RETRY_DELAY_MS = 60000;
+const DEFAULT_WORKER_BG_RETRY_INTERVAL_MS = 60000;
+const MAX_WORKER_BG_RETRY_DELAY_MS = 300000;
+
+const NON_RETRYABLE_ERROR_CODES = new Set<string | number>([
+    'TokenInvalid',
+    'DisallowedIntents',
+    'ShardingRequired',
+    'ShardingInvalid',
+    4004, // Authentication failed
+    4013, // Invalid intent(s)
+    4014, // Disallowed intent(s)
+]);
+
 // Registry to hold all worker states
 const workers: WorkerState[] = [];
+
+// Track per-Client event loading, login attempts, and retry cancellation across restarts/tests
+const eventsLoadedClients = new WeakSet<Client>();
+const loginAttemptedClients = new WeakSet<Client>();
+const pendingRetryTimers = new Set<ReturnType<typeof setTimeout>>();
+const pendingDelayResolvers = new Set<() => void>();
+let loginGeneration = 0;
+
+function isNonRetryableLoginError(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) {
+        return false;
+    }
+    if ('code' in error) {
+        const code = error.code;
+        if (
+            (typeof code === 'string' || typeof code === 'number') &&
+            NON_RETRYABLE_ERROR_CODES.has(code)
+        ) {
+            return true;
+        }
+    }
+    if ('status' in error && (error.status === 401 || error.status === 403)) {
+        return true;
+    }
+    return false;
+}
+
+function cancelPendingLogins(): void {
+    loginGeneration += 1;
+    for (const timer of pendingRetryTimers) {
+        clearTimeout(timer);
+    }
+    pendingRetryTimers.clear();
+    for (const resolve of [...pendingDelayResolvers]) {
+        resolve();
+    }
+    pendingDelayResolvers.clear();
+}
+
+function waitWithCancellation(ms: number, generation: number): Promise<boolean> {
+    if (generation !== loginGeneration) {
+        return Promise.resolve(false);
+    }
+    if (ms <= 0) {
+        return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+        const finish = () => {
+            pendingRetryTimers.delete(timer);
+            pendingDelayResolvers.delete(finish);
+            resolve(generation === loginGeneration);
+        };
+        const timer = setTimeout(finish, ms);
+        if (typeof timer.unref === 'function') {
+            timer.unref();
+        }
+        pendingRetryTimers.add(timer);
+        pendingDelayResolvers.add(finish);
+    });
+}
+
+function createBotClient(botConfig: BotConfig): Client {
+    const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates];
+
+    // Only the controller needs message content/guild messages for plugins/commands
+    if (botConfig.role === 'controller') {
+        intents.push(GatewayIntentBits.GuildMessages);
+        intents.push(GatewayIntentBits.MessageContent);
+    }
+
+    const client = new Client({
+        intents: intents,
+    });
+
+    // Attach role to client for event handlers to access
+    // @ts-expect-error - Injecting custom property
+    client.role = botConfig.role;
+
+    // Register basic error and status logging handlers to keep track of connection issues
+    if (typeof client.on === 'function') {
+        client.on('error', (error) => {
+            logger.error(`[${botConfig.name}] Client error: ${error.stack || error.message}`);
+        });
+
+        client.on('warn', (warning) => {
+            logger.warn(`[${botConfig.name}] Client warning: ${warning}`);
+        });
+
+        client.on('shardDisconnect', (event, shardId) => {
+            logger.warn(
+                `[${botConfig.name}] Shard ${shardId} disconnected: Code ${event.code}, Reason: ${event.reason}`,
+            );
+        });
+
+        client.on('shardReconnecting', (shardId) => {
+            logger.info(`[${botConfig.name}] Shard ${shardId} is reconnecting...`);
+        });
+
+        client.on('shardResume', (shardId, replayed) => {
+            logger.info(
+                `[${botConfig.name}] Shard ${shardId} resumed. Replayed events: ${replayed}`,
+            );
+        });
+    }
+
+    return client;
+}
+
+async function ensureEventsLoaded(client: Client, workerName: string): Promise<void> {
+    if (eventsLoadedClients.has(client)) {
+        return;
+    }
+    eventsLoadedClients.add(client);
+    await loadEvents(client, workerName);
+}
+
+async function destroyClientSafely(client: Client, workerName: string): Promise<void> {
+    if (typeof client.destroy !== 'function') {
+        return;
+    }
+    try {
+        await client.destroy();
+    } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logger.warn(`[workerpool] Error destroying failed client for ${workerName}: ${msg}`);
+    }
+}
+
+async function rebuildWorkerClient(
+    worker: WorkerState,
+    botConfig: BotConfig,
+    generation: number,
+): Promise<Client | null> {
+    const previousClient = worker.client;
+    await destroyClientSafely(previousClient, worker.name);
+    if (generation !== loginGeneration) {
+        return null;
+    }
+
+    // Client.login() destroys WebSocketManager on failure, so retries require a fresh Client
+    const nextClient = createBotClient(botConfig);
+    if (previousClient.commands) {
+        nextClient.commands = previousClient.commands;
+    }
+    worker.client = nextClient;
+    return nextClient;
+}
+
+async function attemptClientLogin(
+    worker: WorkerState,
+    botConfig: BotConfig,
+    generation: number,
+): Promise<boolean> {
+    if (generation !== loginGeneration) {
+        return false;
+    }
+
+    if (loginAttemptedClients.has(worker.client)) {
+        const rebuilt = await rebuildWorkerClient(worker, botConfig, generation);
+        if (!rebuilt) {
+            return false;
+        }
+    }
+
+    const activeClient = worker.client;
+    await ensureEventsLoaded(activeClient, worker.name);
+    if (generation !== loginGeneration) {
+        return false;
+    }
+
+    loginAttemptedClients.add(activeClient);
+    await activeClient.login(botConfig.token);
+    if (generation !== loginGeneration) {
+        await destroyClientSafely(activeClient, worker.name);
+        return false;
+    }
+
+    return true;
+}
+
+function scheduleWorkerLoginRetry(
+    worker: WorkerState,
+    botConfig: BotConfig,
+    generation: number,
+    delayMs: number,
+): void {
+    if (generation !== loginGeneration) {
+        return;
+    }
+
+    const boundedDelay = Math.max(0, Math.min(delayMs, MAX_WORKER_BG_RETRY_DELAY_MS));
+    const timer = setTimeout(() => {
+        pendingRetryTimers.delete(timer);
+        if (generation !== loginGeneration) {
+            return;
+        }
+
+        void (async () => {
+            try {
+                const loggedIn = await attemptClientLogin(worker, botConfig, generation);
+                if (loggedIn) {
+                    logger.info(`[${worker.name}] Recovered and logged in as ${worker.role}`);
+                }
+            } catch (error: unknown) {
+                const msg = error instanceof Error ? error.message : String(error);
+                if (isNonRetryableLoginError(error)) {
+                    logger.error(
+                        `[workerpool] Fatal background login error for ${worker.name}: ${msg}`,
+                    );
+                    return;
+                }
+                if (generation !== loginGeneration) {
+                    return;
+                }
+                const nextDelay = Math.min(
+                    Math.max(boundedDelay, 1) * 2,
+                    MAX_WORKER_BG_RETRY_DELAY_MS,
+                );
+                logger.warn(
+                    `[workerpool] Background login failed for ${worker.name}: ${msg}. Retrying in ${nextDelay}ms...`,
+                );
+                scheduleWorkerLoginRetry(worker, botConfig, generation, nextDelay);
+            }
+        })();
+    }, boundedDelay);
+
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+    pendingRetryTimers.add(timer);
+}
 
 /**
  * Create all bot clients defined in config but do not login yet
@@ -18,48 +272,7 @@ function createBots(): WorkerState[] {
     if (workers.length > 0) return workers;
 
     for (const botConfig of bots) {
-        const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates];
-
-        // Only the controller needs message content/guild messages for plugins/commands
-        if (botConfig.role === 'controller') {
-            intents.push(GatewayIntentBits.GuildMessages);
-            intents.push(GatewayIntentBits.MessageContent);
-        }
-
-        const client = new Client({
-            intents: intents,
-        });
-
-        // Attach role to client for event handlers to access
-        // @ts-expect-error - Injecting custom property
-        client.role = botConfig.role;
-
-        // Register basic error and status logging handlers to keep track of connection issues
-        if (typeof client.on === 'function') {
-            client.on('error', (error) => {
-                logger.error(`[${botConfig.name}] Client error: ${error.stack || error.message}`);
-            });
-
-            client.on('warn', (warning) => {
-                logger.warn(`[${botConfig.name}] Client warning: ${warning}`);
-            });
-
-            client.on('shardDisconnect', (event, shardId) => {
-                logger.warn(
-                    `[${botConfig.name}] Shard ${shardId} disconnected: Code ${event.code}, Reason: ${event.reason}`,
-                );
-            });
-
-            client.on('shardReconnecting', (shardId) => {
-                logger.info(`[${botConfig.name}] Shard ${shardId} is reconnecting...`);
-            });
-
-            client.on('shardResume', (shardId, replayed) => {
-                logger.info(
-                    `[${botConfig.name}] Shard ${shardId} resumed. Replayed events: ${replayed}`,
-                );
-            });
-        }
+        const client = createBotClient(botConfig);
 
         workers.push({
             name: botConfig.name,
@@ -76,10 +289,22 @@ function createBots(): WorkerState[] {
 }
 
 /**
- * Login all bots
+ * Login all bots with exponential backoff retries on transient failures.
+ * Rejects if the controller bot fails to log in so the supervisor can restart cleanly.
  * @returns {Promise<void>}
  */
-async function loginBots(): Promise<void> {
+async function loginBots(options: LoginBotsOptions = {}): Promise<void> {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_LOGIN_ATTEMPTS);
+    const initialDelayMs = Math.max(0, options.initialDelayMs ?? DEFAULT_INITIAL_RETRY_DELAY_MS);
+    const maxDelayMs = Math.max(0, options.maxDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS);
+    const workerBgRetryIntervalMs = Math.max(
+        0,
+        options.workerBackgroundRetryIntervalMs ?? DEFAULT_WORKER_BG_RETRY_INTERVAL_MS,
+    );
+
+    cancelPendingLogins();
+    const generation = loginGeneration;
+
     const loginPromises = bots.map(async (botConfig) => {
         const worker = workers.find((w) => w.name === botConfig.name);
         if (!worker) {
@@ -89,22 +314,75 @@ async function loginBots(): Promise<void> {
             return;
         }
 
-        try {
-            // Load events for this worker
-            await loadEvents(worker.client, worker.name);
+        let lastErrorMsg = 'Unknown login error';
+        let nonRetryable = false;
+        let attemptsMade = 0;
 
-            await worker.client.login(botConfig.token);
-            logger.info(
-                `[${worker.name}] Logged in as ${worker.role}${worker.role === 'controller' ? ' (Leader)' : ''}`,
+        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (generation !== loginGeneration) {
+                return;
+            }
+            attemptsMade = attempt;
+
+            try {
+                const loggedIn = await attemptClientLogin(worker, botConfig, generation);
+                if (loggedIn) {
+                    logger.info(
+                        `[${worker.name}] Logged in as ${worker.role}${worker.role === 'controller' ? ' (Leader)' : ''}`,
+                    );
+                }
+                return;
+            } catch (error: unknown) {
+                lastErrorMsg = error instanceof Error ? error.message : String(error);
+                if (isNonRetryableLoginError(error)) {
+                    nonRetryable = true;
+                    logger.error(
+                        `[workerpool] Fatal login error for ${worker.name}: ${lastErrorMsg}`,
+                    );
+                    break;
+                }
+
+                if (attempt < maxAttempts) {
+                    const delay = Math.min(initialDelayMs * 2 ** (attempt - 1), maxDelayMs);
+                    logger.warn(
+                        `[workerpool] Failed to login ${worker.name} (attempt ${attempt}/${maxAttempts}): ${lastErrorMsg}. Retrying in ${delay}ms...`,
+                    );
+                    const shouldContinue = await waitWithCancellation(delay, generation);
+                    if (!shouldContinue) {
+                        return;
+                    }
+                } else {
+                    logger.error(
+                        `[workerpool] Failed to login ${worker.name} after ${attemptsMade} attempt(s): ${lastErrorMsg}`,
+                    );
+                }
+            }
+        }
+
+        if (generation !== loginGeneration) {
+            return;
+        }
+
+        if (botConfig.role === 'controller') {
+            throw new Error(
+                `Controller bot "${worker.name}" failed to login after ${attemptsMade} attempt(s): ${lastErrorMsg}`,
             );
+        }
 
-            // Initial presence is now handled in ready.ts event
-        } catch (error: unknown) {
-            const msg = error instanceof Error ? error.message : String(error);
-            logger.error(`[workerpool] Failed to login ${worker.name}: ${msg}`);
+        if (!nonRetryable) {
+            logger.warn(
+                `[workerpool] Scheduling background login recovery for worker ${worker.name} in ${workerBgRetryIntervalMs}ms.`,
+            );
+            scheduleWorkerLoginRetry(worker, botConfig, generation, workerBgRetryIntervalMs);
         }
     });
-    await Promise.all(loginPromises);
+
+    try {
+        await Promise.all(loginPromises);
+    } catch (error) {
+        cancelPendingLogins();
+        throw error;
+    }
 }
 
 /**
@@ -288,6 +566,7 @@ function releaseWorker(voiceChannelId: string): void {
  * Release all workers to idle state
  */
 function releaseAllWorkers(): void {
+    cancelPendingLogins();
     for (const worker of workers) {
         worker.busy = false;
         worker.guildId = null;
@@ -312,6 +591,7 @@ function releaseAllWorkers(): void {
 export default {
     createBots,
     loginBots,
+    cancelPendingLogins,
     getController,
     allocateWorker,
     findWorkerByVoiceChannel,

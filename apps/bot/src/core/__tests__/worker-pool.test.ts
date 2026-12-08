@@ -1,5 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from 'discord.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { loadEvents } from '../../utils/event-loader.js';
 import logger from '../logger.js';
 import workerPool from '../worker-pool.js';
 
@@ -12,9 +14,14 @@ vi.mock('../logger.js', () => ({
     },
 }));
 
+vi.mock('../../utils/event-loader.js', () => ({
+    loadEvents: vi.fn().mockResolvedValue(undefined),
+}));
+
 vi.mock('discord.js', () => {
     const MockClient = vi.fn();
     MockClient.prototype.login = vi.fn().mockResolvedValue('token');
+    MockClient.prototype.destroy = vi.fn().mockResolvedValue(undefined);
     MockClient.prototype.user = {
         setPresence: vi.fn(),
     };
@@ -25,6 +32,8 @@ vi.mock('discord.js', () => {
         GatewayIntentBits: {
             Guilds: 1,
             GuildVoiceStates: 2,
+            GuildMessages: 4,
+            MessageContent: 8,
         },
         ActivityType: {
             Custom: 4,
@@ -48,8 +57,14 @@ vi.mock('../../config/afr-config.js', () => ({
 describe('WorkerPool', () => {
     beforeEach(() => {
         vi.clearAllMocks();
-        // Reset workers state if possible, or just release all
+        // Reset workers state and cancel any pending retry timers
         workerPool.releaseAllWorkers();
+    });
+
+    afterEach(() => {
+        workerPool.cancelPendingLogins();
+        vi.mocked(Client.prototype.login).mockReset();
+        vi.mocked(Client.prototype.login).mockResolvedValue('token');
     });
 
     it('should create bots based on config', () => {
@@ -110,5 +125,169 @@ describe('WorkerPool', () => {
         // Check if login was called on clients (need access to client mocks, but difficult here without exposing them)
         // We can check logger instead
         expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('Logged in as'));
+    });
+
+    it('should retry transient login failures and rebuild client while preserving commands', async () => {
+        workerPool.createBots();
+        const controller = workerPool.getController()!;
+        const initialClient = controller.client;
+        const mockCommands = { get: vi.fn() } as unknown as Client['commands'];
+        initialClient.commands = mockCommands;
+
+        const loginMock = vi.mocked(Client.prototype.login);
+        loginMock
+            .mockRejectedValueOnce(new Error('Connect Timeout Error'))
+            .mockResolvedValue('token');
+
+        await workerPool.loginBots({ maxAttempts: 3, initialDelayMs: 1, maxDelayMs: 5 });
+
+        expect(controller.client).not.toBe(initialClient);
+        expect(vi.mocked(initialClient.destroy).mock.contexts).toContain(initialClient);
+        expect(controller.client.commands).toBe(mockCommands);
+        const jasperLoadedClients = vi
+            .mocked(loadEvents)
+            .mock.calls.filter(([, name]) => name === 'Jasper')
+            .map(([client]) => client);
+        expect(jasperLoadedClients).toHaveLength(2);
+        expect(new Set(jasperLoadedClients).size).toBe(2);
+        expect(jasperLoadedClients[1]).toBe(controller.client);
+        expect(logger.warn).toHaveBeenCalledWith(
+            expect.stringContaining('Failed to login Jasper (attempt 1/3)'),
+        );
+    });
+
+    it('should rebuild a previously failed client on the first attempt of a subsequent loginBots call', async () => {
+        workerPool.createBots();
+        const controller = workerPool.getController()!;
+
+        vi.mocked(Client.prototype.login).mockRejectedValue(new Error('Connect Timeout Error'));
+        await expect(
+            workerPool.loginBots({ maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 5 }),
+        ).rejects.toThrow('Controller bot "Jasper" failed to login after 1 attempt(s)');
+
+        const failedClient = controller.client;
+        vi.mocked(Client.prototype.login).mockResolvedValue('token');
+
+        await workerPool.loginBots({ maxAttempts: 1, initialDelayMs: 1, maxDelayMs: 5 });
+
+        expect(controller.client).not.toBe(failedClient);
+        expect(failedClient.destroy).toHaveBeenCalled();
+    });
+
+    it('should reject when controller login exhausts retries so supervisor can restart', async () => {
+        workerPool.createBots();
+        vi.mocked(Client.prototype.login).mockRejectedValue(new Error('Connect Timeout Error'));
+
+        await expect(
+            workerPool.loginBots({ maxAttempts: 2, initialDelayMs: 1, maxDelayMs: 5 }),
+        ).rejects.toThrow('Controller bot "Jasper" failed to login after 2 attempt(s)');
+    });
+
+    it.each([
+        { label: 'TokenInvalid code', errorProps: { code: 'TokenInvalid' } },
+        { label: 'numeric close code 4004', errorProps: { code: 4004 } },
+        { label: 'HTTP status 401', errorProps: { status: 401 } },
+        { label: 'HTTP status 403', errorProps: { status: 403 } },
+    ])(
+        'should fail immediately without retrying on non-retryable auth errors ($label)',
+        async ({ errorProps }) => {
+            workerPool.createBots();
+            const authError = Object.assign(new Error('Fatal auth error'), errorProps);
+            const loginMock = vi.mocked(Client.prototype.login);
+            loginMock.mockImplementation(function (this: Client, token?: string) {
+                if (token === 'jasper-token') {
+                    return Promise.reject(authError);
+                }
+                return Promise.resolve('token');
+            });
+
+            await expect(
+                workerPool.loginBots({ maxAttempts: 4, initialDelayMs: 5000, maxDelayMs: 5000 }),
+            ).rejects.toThrow('Controller bot "Jasper" failed to login after 1 attempt(s)');
+            expect(logger.error).toHaveBeenCalledWith(
+                expect.stringContaining('Fatal login error for Jasper'),
+            );
+        },
+    );
+
+    it('should cancel pending worker background recovery when controller startup fails', async () => {
+        workerPool.createBots();
+        vi.mocked(Client.prototype.login).mockImplementation(async function (
+            this: Client,
+            token?: string,
+        ) {
+            if (token === 'jasper-token') {
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            throw new Error('Connect Timeout Error');
+        });
+
+        await expect(
+            workerPool.loginBots({
+                maxAttempts: 1,
+                initialDelayMs: 1,
+                maxDelayMs: 5,
+                workerBackgroundRetryIntervalMs: 10,
+            }),
+        ).rejects.toThrow('Controller bot "Jasper" failed to login after 1 attempt(s)');
+
+        await new Promise((resolve) => setTimeout(resolve, 35));
+        expect(logger.info).not.toHaveBeenCalledWith(
+            expect.stringContaining('Recovered and logged in as worker'),
+        );
+    });
+
+    it('should schedule background recovery when a non-controller worker fails startup login', async () => {
+        workerPool.createBots();
+        const workers = workerPool.getWorkers();
+        const misty = workers.find((w) => w.name === 'Misty')!;
+        const initialMistyClient = misty.client;
+
+        let mistyAttempts = 0;
+        vi.mocked(Client.prototype.login).mockImplementation(function (
+            this: Client,
+            token?: string,
+        ) {
+            if (token === 'misty-token') {
+                mistyAttempts += 1;
+                if (mistyAttempts <= 2) {
+                    return Promise.reject(new Error('Connect Timeout Error'));
+                }
+            }
+            return Promise.resolve('token');
+        });
+
+        await workerPool.loginBots({
+            maxAttempts: 2,
+            initialDelayMs: 1,
+            maxDelayMs: 5,
+            workerBackgroundRetryIntervalMs: 5,
+        });
+
+        expect(logger.warn).toHaveBeenCalledWith(
+            expect.stringContaining('Scheduling background login recovery for worker Misty'),
+        );
+
+        await vi.waitFor(() => {
+            expect(logger.info).toHaveBeenCalledWith(
+                expect.stringContaining('[Misty] Recovered and logged in as worker'),
+            );
+        });
+        expect(misty.client).not.toBe(initialMistyClient);
+    });
+
+    it('should abort pending retry timers when cancelPendingLogins is called', async () => {
+        workerPool.createBots();
+        vi.mocked(Client.prototype.login).mockRejectedValueOnce(new Error('Connect Timeout Error'));
+
+        const loginPromise = workerPool.loginBots({
+            maxAttempts: 3,
+            initialDelayMs: 5000,
+            maxDelayMs: 5000,
+        });
+
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        workerPool.cancelPendingLogins();
+        await expect(loginPromise).resolves.toBeUndefined();
     });
 });
