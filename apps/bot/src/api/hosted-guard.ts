@@ -33,20 +33,66 @@ export interface HostedGuardOptions {
     profile?: RuntimeProfile;
 }
 
+const recordedRoutesByServer = new WeakMap<FastifyInstance, Set<string>>();
+
 /**
- * Fastify plugin that fails closed on startup if any legacy or dangerous routes
- * are registered when running under the 'hosted' runtime profile.
+ * Reconstructs full route paths from Fastify's `printRoutes()` tree output
+ * (supports both `commonPrefix: true` and `commonPrefix: false`, including
+ * nested trees under `/` and nested sub-routes like `/storage/:filename`).
+ */
+export function extractRouteUrlsFromPrintRoutes(printed: string): string[] {
+    const urls: string[] = [];
+    const stack: Array<{ indent: number; segment: string }> = [];
+
+    for (const rawLine of printed.split('\n')) {
+        const match = rawLine.match(/^([│├└─\s]*)(.+?)\s*$/);
+        if (!match) continue;
+
+        const prefix = match[1];
+        const rest = match[2];
+        if (!rest) continue;
+
+        const indent = prefix.length;
+        const methodIdx = rest.indexOf(' (');
+        const hasMethods = methodIdx !== -1;
+        const segment = (hasMethods ? rest.slice(0, methodIdx) : rest).trim();
+        if (!segment) continue;
+
+        while (stack.length > 0 && stack[stack.length - 1].indent >= indent) {
+            stack.pop();
+        }
+        stack.push({ indent, segment });
+
+        if (hasMethods) {
+            const fullPath = stack.map((entry) => entry.segment).join('');
+            if (fullPath.startsWith('/')) {
+                urls.push(fullPath);
+            }
+        }
+    }
+
+    return urls;
+}
+
+/**
+ * Fastify plugin that tracks all registered routes for safety inspection and
+ * fails closed on startup if any legacy or dangerous routes are registered
+ * when running under the 'hosted' runtime profile.
  */
 export const hostedGuardPlugin: FastifyPluginAsync<HostedGuardOptions> = async (
     fastify: FastifyInstance,
     options: HostedGuardOptions,
 ) => {
     const profile = options.profile ?? RUNTIME_PROFILE;
-    if (profile !== 'hosted') {
-        return;
-    }
+    const routes = recordedRoutesByServer.get(fastify) ?? new Set<string>();
+    recordedRoutesByServer.set(fastify, routes);
 
     fastify.addHook('onRoute', (routeOptions) => {
+        routes.add(routeOptions.url);
+        if (profile !== 'hosted') {
+            return;
+        }
+
         const check = isForbiddenHostedRoute(routeOptions.url);
         if (check.forbidden) {
             throw new Error(
@@ -60,6 +106,8 @@ export const hostedGuardPlugin: FastifyPluginAsync<HostedGuardOptions> = async (
 
 /**
  * Assertion utility to ensure server has no forbidden hosted routes.
+ * Uses exact route URL matching via `isForbiddenHostedRoute` against both
+ * `onRoute`-recorded paths and `printRoutes({ commonPrefix: false })`.
  * Throws immediately if violations are detected.
  */
 export function assertHostedRouteSafety(
@@ -70,38 +118,33 @@ export function assertHostedRouteSafety(
         return;
     }
 
-    // Inspect server's registered routes via printRoutes or internal route structure if available
-    // When using hostedGuardPlugin, the onRoute hook guarantees immediate failure,
-    // but this function provides an explicit checkpoint prior to listen.
-    const forbiddenFound: string[] = [];
+    const candidateUrls = new Set<string>();
 
-    // Check if server has routes registered
-    const routesString = typeof server.printRoutes === 'function' ? server.printRoutes() : '';
-    for (const rule of FORBIDDEN_HOSTED_ROUTE_PATTERNS) {
-        // Simple search heuristic for route names in printed route tree
-        if (
-            rule.name.includes('/api/auth') &&
-            (routesString.includes('/api/auth') || routesString.includes('/auth/login'))
-        ) {
-            forbiddenFound.push(rule.name);
-        } else if (rule.name.includes('/api/devtools') && routesString.includes('/api/devtools')) {
-            forbiddenFound.push(rule.name);
-        } else if (
-            rule.name.includes('global dashboard') &&
-            routesString.includes(rule.name.split(' ')[2])
-        ) {
-            forbiddenFound.push(rule.name);
-        } else if (
-            rule.name.includes('customer plugin') &&
-            routesString.includes('/api/plugins/install')
-        ) {
-            forbiddenFound.push(rule.name);
+    const recorded = recordedRoutesByServer.get(server);
+    if (recorded) {
+        for (const url of recorded) {
+            candidateUrls.add(url);
         }
     }
 
-    if (forbiddenFound.length > 0) {
+    if (typeof server.printRoutes === 'function') {
+        const printed = server.printRoutes({ commonPrefix: false });
+        for (const url of extractRouteUrlsFromPrintRoutes(printed)) {
+            candidateUrls.add(url);
+        }
+    }
+
+    const forbiddenFound = new Set<string>();
+    for (const url of candidateUrls) {
+        const check = isForbiddenHostedRoute(url);
+        if (check.forbidden && check.ruleName) {
+            forbiddenFound.add(`${check.ruleName} (${url})`);
+        }
+    }
+
+    if (forbiddenFound.size > 0) {
         throw new Error(
-            `Hosted startup validation failed: legacy /api/auth/*, DevTools, dashboard, public operations, or customer plugin-management routes remain enabled. Found: ${forbiddenFound.join(', ')}`,
+            `Hosted startup validation failed: legacy /api/auth/*, DevTools, dashboard, public operations, or customer plugin-management routes remain enabled. Found: ${Array.from(forbiddenFound).join(', ')}`,
         );
     }
 }

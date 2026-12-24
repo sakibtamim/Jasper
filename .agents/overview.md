@@ -9,7 +9,7 @@ All core rules and development protocols have been consolidated under `.agents/r
 - **Main Agent Instructions**: [rules/README.md](rules/README.md)
 - **Project Architecture & Tech Stack**: [rules/overview.md](rules/overview.md)
 - **Development Standards & Coding Rules**: [rules/development.md](rules/development.md)
-- **PR & Code Review Guardrails**: [rules/code-review.md](rules/code-review.md)
+- **Git, Worktrees & Code Reviews**: Use `/git-worktree-ops` and the `agyis-harness` `code-review` skill
 - **Plugin System Rules**: [rules/plugins.md](rules/plugins.md)
 - **GitHub Workflow & Onboarding**: [rules/workflow.md](rules/workflow.md)
 

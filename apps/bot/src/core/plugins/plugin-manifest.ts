@@ -1,7 +1,19 @@
-import { JASPER_PLUGIN_SDK_VERSION, PluginCapability, PluginManifest } from '@jasper/types';
+import {
+    JASPER_PLUGIN_SDK_VERSION,
+    KNOWN_PLUGIN_CAPABILITIES,
+    PluginCapability,
+    PluginManifest,
+} from '@jasper/types';
 import semver from 'semver';
 
 import logger from '../logger.js';
+
+const KNOWN_CAPABILITY_SET: ReadonlySet<string> = new Set(KNOWN_PLUGIN_CAPABILITIES);
+const VALID_RUNTIME_PROFILES: ReadonlySet<string> = new Set(['self-hosted', 'hosted']);
+
+function isRelativeSafePath(filePath: string): boolean {
+    return !filePath.includes('..') && !filePath.startsWith('/') && !filePath.startsWith('\\');
+}
 
 export interface ManifestValidationResult {
     valid: boolean;
@@ -51,12 +63,25 @@ export function validatePluginManifest(
     }
 
     // 4. SDK Range / Jasper Version Compatibility
-    const sdkRange = manifest.sdkVersion || manifest.jasperVersion;
-    if (sdkRange) {
-        if (typeof sdkRange !== 'string' || !semver.validRange(sdkRange)) {
-            errors.push(`Invalid semver range in 'sdkVersion': '${sdkRange}'`);
-        } else if (coreVersion && !semver.satisfies(coreVersion, sdkRange)) {
-            const errorMsg = `Plugin requires SDK version range '${sdkRange}', but core version is '${coreVersion}'`;
+    const versionFields: ReadonlyArray<readonly ['sdkVersion' | 'jasperVersion', unknown]> = [
+        ['sdkVersion', manifest.sdkVersion],
+        ['jasperVersion', manifest.jasperVersion],
+    ];
+
+    for (const [fieldName, rawRange] of versionFields) {
+        if (rawRange === undefined) {
+            continue;
+        }
+        if (typeof rawRange !== 'string' || rawRange.trim().length === 0) {
+            errors.push(`Field '${fieldName}' must be a non-empty semver range string`);
+            continue;
+        }
+        if (!semver.validRange(rawRange)) {
+            errors.push(`Invalid semver range in '${fieldName}': '${rawRange}'`);
+            continue;
+        }
+        if (coreVersion && !semver.satisfies(coreVersion, rawRange)) {
+            const errorMsg = `Plugin requires SDK version range '${rawRange}' (${fieldName}), but core version is '${coreVersion}'`;
             if (strict) {
                 errors.push(errorMsg);
             } else {
@@ -73,21 +98,163 @@ export function validatePluginManifest(
             for (const cap of manifest.capabilities) {
                 if (typeof cap !== 'string' || cap.trim().length === 0) {
                     errors.push(`Invalid capability '${String(cap)}': must be a non-empty string`);
+                } else if (!KNOWN_CAPABILITY_SET.has(cap)) {
+                    errors.push(
+                        `Unknown capability '${cap}': must be one of ${KNOWN_PLUGIN_CAPABILITIES.join(', ')}`,
+                    );
                 }
             }
         }
     }
 
-    // 6. Entry file traversal prevention
-    if (manifest.entry && typeof manifest.entry === 'string') {
-        if (
-            manifest.entry.includes('..') ||
-            manifest.entry.startsWith('/') ||
-            manifest.entry.startsWith('\\')
-        ) {
+    // 6. Runtime Profiles Validation
+    if (manifest.runtimeProfiles !== undefined) {
+        if (!Array.isArray(manifest.runtimeProfiles) || manifest.runtimeProfiles.length === 0) {
+            errors.push(
+                "Field 'runtimeProfiles' must be a non-empty array of 'self-hosted' or 'hosted'",
+            );
+        } else {
+            for (const profile of manifest.runtimeProfiles) {
+                if (typeof profile !== 'string' || !VALID_RUNTIME_PROFILES.has(profile)) {
+                    errors.push(
+                        `Invalid runtimeProfile '${String(profile)}': must be 'self-hosted' or 'hosted'`,
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. Entry file traversal prevention
+    if (manifest.entry !== undefined) {
+        if (typeof manifest.entry !== 'string' || manifest.entry.trim().length === 0) {
+            errors.push("Field 'entry' must be a non-empty relative path string");
+        } else if (!isRelativeSafePath(manifest.entry)) {
             errors.push(
                 `Invalid entry path '${manifest.entry}': must be a relative path within the plugin directory`,
             );
+        }
+    }
+
+    // 8. Web Config Validation
+    if (manifest.web !== undefined) {
+        if (!manifest.web || typeof manifest.web !== 'object' || Array.isArray(manifest.web)) {
+            errors.push("Field 'web' must be an object");
+        } else {
+            const web = manifest.web as unknown as Record<string, unknown>;
+            if (typeof web.entry !== 'string' || web.entry.trim().length === 0) {
+                errors.push("Field 'web.entry' must be a non-empty relative path string");
+            } else if (!isRelativeSafePath(web.entry)) {
+                errors.push(
+                    `Invalid web entry path '${web.entry}': must be a relative path within the plugin directory`,
+                );
+            }
+
+            if (web.pages !== undefined) {
+                if (!Array.isArray(web.pages)) {
+                    errors.push("Field 'web.pages' must be an array");
+                } else {
+                    web.pages.forEach((page, idx) => {
+                        if (!page || typeof page !== 'object' || Array.isArray(page)) {
+                            errors.push(`Field 'web.pages[${idx}]' must be an object`);
+                            return;
+                        }
+                        const p = page as Record<string, unknown>;
+                        if (typeof p.id !== 'string' || p.id.trim().length === 0) {
+                            errors.push(`Field 'web.pages[${idx}].id' must be a non-empty string`);
+                        }
+                        if (
+                            typeof p.path !== 'string' ||
+                            p.path.trim().length === 0 ||
+                            !p.path.startsWith('/')
+                        ) {
+                            errors.push(
+                                `Field 'web.pages[${idx}].path' must be a non-empty string starting with '/'`,
+                            );
+                        }
+                        if (typeof p.component !== 'string' || p.component.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.pages[${idx}].component' must be a non-empty string`,
+                            );
+                        }
+                        if (
+                            p.title !== undefined &&
+                            (typeof p.title !== 'string' || p.title.trim().length === 0)
+                        ) {
+                            errors.push(
+                                `Field 'web.pages[${idx}].title' must be a non-empty string`,
+                            );
+                        }
+                    });
+                }
+            }
+
+            if (web.widgets !== undefined) {
+                if (!Array.isArray(web.widgets)) {
+                    errors.push("Field 'web.widgets' must be an array");
+                } else {
+                    web.widgets.forEach((widget, idx) => {
+                        if (!widget || typeof widget !== 'object' || Array.isArray(widget)) {
+                            errors.push(`Field 'web.widgets[${idx}]' must be an object`);
+                            return;
+                        }
+                        const w = widget as Record<string, unknown>;
+                        if (typeof w.id !== 'string' || w.id.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.widgets[${idx}].id' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof w.slot !== 'string' || w.slot.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.widgets[${idx}].slot' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof w.component !== 'string' || w.component.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.widgets[${idx}].component' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof w.order !== 'number' || !Number.isFinite(w.order)) {
+                            errors.push(
+                                `Field 'web.widgets[${idx}].order' must be a finite number`,
+                            );
+                        }
+                    });
+                }
+            }
+
+            if (web.navItems !== undefined) {
+                if (!Array.isArray(web.navItems)) {
+                    errors.push("Field 'web.navItems' must be an array");
+                } else {
+                    web.navItems.forEach((navItem, idx) => {
+                        if (!navItem || typeof navItem !== 'object' || Array.isArray(navItem)) {
+                            errors.push(`Field 'web.navItems[${idx}]' must be an object`);
+                            return;
+                        }
+                        const n = navItem as Record<string, unknown>;
+                        if (typeof n.id !== 'string' || n.id.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.navItems[${idx}].id' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof n.label !== 'string' || n.label.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.navItems[${idx}].label' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof n.icon !== 'string' || n.icon.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.navItems[${idx}].icon' must be a non-empty string`,
+                            );
+                        }
+                        if (typeof n.href !== 'string' || n.href.trim().length === 0) {
+                            errors.push(
+                                `Field 'web.navItems[${idx}].href' must be a non-empty string`,
+                            );
+                        }
+                    });
+                }
+            }
         }
     }
 
@@ -128,5 +295,5 @@ export function isCapabilityDeclared(
         return true;
     }
 
-    return manifest.capabilities.includes(capability) || manifest.capabilities.includes('*');
+    return manifest.capabilities.includes(capability);
 }

@@ -3,6 +3,7 @@ import { FastifyInstance } from 'fastify';
 
 import {
     AuthenticatedPrincipal,
+    GuildAccessPolicy,
     GuildScope,
     PluginAudioEnqueueService,
     PrincipalType,
@@ -19,18 +20,20 @@ export const JASPER_PLUGIN_SDK_VERSION = '1.0.0';
 
 // --- Capabilities ---
 
-export type PluginCapability =
-    | 'audio:play'
-    | 'audio:enqueue'
-    | 'storage:read'
-    | 'storage:write'
-    | 'routes:register'
-    | 'commands:register'
-    | 'installation:runtime'
-    | 'component:state'
-    | 'hooks:subscribe'
-    | 'tasks:schedule'
-    | string;
+export const KNOWN_PLUGIN_CAPABILITIES = [
+    'audio:play',
+    'audio:enqueue',
+    'storage:read',
+    'storage:write',
+    'routes:register',
+    'commands:register',
+    'installation:runtime',
+    'component:state',
+    'hooks:subscribe',
+    'tasks:schedule',
+] as const;
+
+export type PluginCapability = (typeof KNOWN_PLUGIN_CAPABILITIES)[number];
 
 // --- Manifest Types ---
 
@@ -45,7 +48,7 @@ export interface PluginWebPageConfig {
     id: string;
     path: string;
     component: string;
-    title: string;
+    title?: string;
 }
 
 export interface PluginWebNavItemConfig {
@@ -407,6 +410,9 @@ export interface PluginContext {
     // Narrow hosted adapter operations
     installationOperations?: InstallationRuntimeOperations;
     componentState?: RuntimeComponentStateStore;
+
+    // Fail-closed guild access policy registration (requires 'installation:runtime' capability)
+    registerGuildAccessPolicy(policy: GuildAccessPolicy): DisposalHandle;
 
     // Capability verification
     hasCapability?: (capability: PluginCapability) => boolean;

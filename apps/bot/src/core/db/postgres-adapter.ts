@@ -738,23 +738,51 @@ export class PostgresAdapter implements DatabaseAdapter {
         ]);
     }
 
-    async deletePlaysForSong(songUrl: string): Promise<void> {
+    async deletePlaysForSong(songUrl: string, installationId?: string): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
+        if (installationId) {
+            await this.pool.query(
+                'DELETE FROM plays WHERE song_url = $1 AND installation_id = $2',
+                [songUrl, installationId],
+            );
+            return;
+        }
         await this.pool.query('DELETE FROM plays WHERE song_url = $1', [songUrl]);
     }
 
-    async deletePlaysForUser(userId: string): Promise<void> {
+    async deletePlaysForUser(userId: string, installationId?: string): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
+        if (installationId) {
+            await this.pool.query('DELETE FROM plays WHERE user_id = $1 AND installation_id = $2', [
+                userId,
+                installationId,
+            ]);
+            return;
+        }
         await this.pool.query('DELETE FROM plays WHERE user_id = $1', [userId]);
     }
 
-    async deletePlaysForChannel(channelId: string): Promise<void> {
+    async deletePlaysForChannel(channelId: string, installationId?: string): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
+        if (installationId) {
+            await this.pool.query(
+                'DELETE FROM plays WHERE channel_id = $1 AND installation_id = $2',
+                [channelId, installationId],
+            );
+            return;
+        }
         await this.pool.query('DELETE FROM plays WHERE channel_id = $1', [channelId]);
     }
 
-    async deletePlaysForBot(botName: string): Promise<void> {
+    async deletePlaysForBot(botName: string, installationId?: string): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
+        if (installationId) {
+            await this.pool.query(
+                'DELETE FROM plays WHERE bot_name = $1 AND installation_id = $2',
+                [botName, installationId],
+            );
+            return;
+        }
         await this.pool.query('DELETE FROM plays WHERE bot_name = $1', [botName]);
     }
 
@@ -825,39 +853,52 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     // Plugin Meta Implementation
-    async isPluginEnabled(pluginId: string): Promise<boolean | null> {
+    async isPluginEnabled(
+        pluginId: string,
+        installationId: string = 'default',
+    ): Promise<boolean | null> {
         if (!this.pool) throw new Error('Database not initialized');
         const result = await this.pool.query(
-            'SELECT enabled FROM plugin_meta WHERE plugin_id = $1',
-            [pluginId],
+            'SELECT enabled FROM plugin_meta WHERE plugin_id = $1 AND installation_id = $2',
+            [pluginId, installationId],
         );
         if (result.rows.length === 0) return null;
         return result.rows[0].enabled;
     }
 
-    async setPluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
+    async setPluginEnabled(
+        pluginId: string,
+        enabled: boolean,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
         await this.pool.query(
             `
-            INSERT INTO plugin_meta (plugin_id, enabled, updated_at)
-            VALUES ($1, $2, NOW())
-            ON CONFLICT (plugin_id) DO UPDATE SET
+            INSERT INTO plugin_meta (plugin_id, enabled, installation_id, updated_at)
+            VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (plugin_id, installation_id) DO UPDATE SET
                 enabled = EXCLUDED.enabled,
                 updated_at = NOW()
         `,
-            [pluginId, enabled],
+            [pluginId, enabled, installationId],
         );
     }
 
-    async deletePluginMeta(pluginId: string): Promise<void> {
+    async deletePluginMeta(pluginId: string, installationId: string = 'default'): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
-        await this.pool.query('DELETE FROM plugin_meta WHERE plugin_id = $1', [pluginId]);
+        await this.pool.query(
+            'DELETE FROM plugin_meta WHERE plugin_id = $1 AND installation_id = $2',
+            [pluginId, installationId],
+        );
     }
 
-    async getAllPluginMeta(): Promise<Array<{ pluginId: string; enabled: boolean }>> {
+    async getAllPluginMeta(
+        installationId: string = 'default',
+    ): Promise<Array<{ pluginId: string; enabled: boolean }>> {
         if (!this.pool) throw new Error('Database not initialized');
         const result = await this.pool.query(
-            'SELECT plugin_id as "pluginId", enabled FROM plugin_meta',
+            'SELECT plugin_id as "pluginId", enabled FROM plugin_meta WHERE installation_id = $1',
+            [installationId],
         );
         return result.rows.map((row) => ({
             pluginId: row.pluginId,
@@ -866,22 +907,27 @@ export class PostgresAdapter implements DatabaseAdapter {
     }
 
     // Cookie Repository Implementation
-    async addCookie(name: string, content: string): Promise<void> {
+    async addCookie(
+        name: string,
+        content: string,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
         const encryptedContent = encrypt(content, ENCRYPTION_KEY);
         await this.pool.query(
             `
-            INSERT INTO yt_dlp_cookies (name, content, updated_at)
-            VALUES ($1, $2, NOW())
+            INSERT INTO yt_dlp_cookies (name, content, installation_id, updated_at)
+            VALUES ($1, $2, $3, NOW())
         `,
-            [name, encryptedContent],
+            [name, encryptedContent, installationId],
         );
     }
 
-    async getCookies(): Promise<YtDlpCookie[]> {
+    async getCookies(installationId: string = 'default'): Promise<YtDlpCookie[]> {
         if (!this.pool) throw new Error('Database not initialized');
         const result = await this.pool.query(
-            'SELECT * FROM yt_dlp_cookies ORDER BY created_at DESC',
+            'SELECT * FROM yt_dlp_cookies WHERE installation_id = $1 ORDER BY created_at DESC',
+            [installationId],
         );
         return result.rows.map((row) => ({
             id: row.id,
@@ -893,12 +939,16 @@ export class PostgresAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         }));
     }
 
-    async getCookie(id: number): Promise<YtDlpCookie | null> {
+    async getCookie(id: number, installationId: string = 'default'): Promise<YtDlpCookie | null> {
         if (!this.pool) throw new Error('Database not initialized');
-        const result = await this.pool.query('SELECT * FROM yt_dlp_cookies WHERE id = $1', [id]);
+        const result = await this.pool.query(
+            'SELECT * FROM yt_dlp_cookies WHERE id = $1 AND installation_id = $2',
+            [id, installationId],
+        );
         if (result.rows.length === 0) return null;
         const row = result.rows[0];
         return {
@@ -911,12 +961,14 @@ export class PostgresAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         };
     }
 
     async updateCookie(
         id: number,
-        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt'>>,
+        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt' | 'installationId'>>,
+        installationId: string = 'default',
     ): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
 
@@ -952,20 +1004,29 @@ export class PostgresAdapter implements DatabaseAdapter {
         if (sets.length === 0) return;
 
         sets.push(`updated_at = NOW()`);
-        values.push(id);
+        const idParam = paramIndex++;
+        const installationParam = paramIndex++;
+        values.push(id, installationId);
 
         await this.pool.query(
-            `UPDATE yt_dlp_cookies SET ${sets.join(', ')} WHERE id = $${paramIndex}`,
+            `UPDATE yt_dlp_cookies SET ${sets.join(', ')} WHERE id = $${idParam} AND installation_id = $${installationParam}`,
             values,
         );
     }
 
-    async deleteCookie(id: number): Promise<void> {
+    async deleteCookie(id: number, installationId: string = 'default'): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
-        await this.pool.query('DELETE FROM yt_dlp_cookies WHERE id = $1', [id]);
+        await this.pool.query('DELETE FROM yt_dlp_cookies WHERE id = $1 AND installation_id = $2', [
+            id,
+            installationId,
+        ]);
     }
 
-    async rotateCookieStats(id: number, success: boolean): Promise<void> {
+    async rotateCookieStats(
+        id: number,
+        success: boolean,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.pool) throw new Error('Database not initialized');
         await this.pool.query(
             `
@@ -975,20 +1036,23 @@ export class PostgresAdapter implements DatabaseAdapter {
                 failure_count = failure_count + $2,
                 last_used = NOW(),
                 updated_at = NOW()
-            WHERE id = $3
+            WHERE id = $3 AND installation_id = $4
         `,
-            [success ? 1 : 0, success ? 0 : 1, id],
+            [success ? 1 : 0, success ? 0 : 1, id, installationId],
         );
     }
 
-    async getBestCookie(): Promise<YtDlpCookie | null> {
+    async getBestCookie(installationId: string = 'default'): Promise<YtDlpCookie | null> {
         if (!this.pool) throw new Error('Database not initialized');
-        const result = await this.pool.query(`
+        const result = await this.pool.query(
+            `
             SELECT * FROM yt_dlp_cookies 
-            WHERE is_active = TRUE 
+            WHERE is_active = TRUE AND installation_id = $1
             ORDER BY (CAST(success_count AS FLOAT) / (success_count + failure_count + 1)) DESC, last_used ASC
             LIMIT 1
-        `);
+        `,
+            [installationId],
+        );
         if (result.rows.length === 0) return null;
         const row = result.rows[0];
         return {
@@ -1001,6 +1065,7 @@ export class PostgresAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         };
     }
 }

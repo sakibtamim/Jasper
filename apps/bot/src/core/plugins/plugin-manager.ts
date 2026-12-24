@@ -11,6 +11,7 @@ import {
 import {
     Command,
     DisposalHandle,
+    GuildAccessPolicy,
     IPluginRouter,
     Plugin,
     PluginCapability,
@@ -31,6 +32,7 @@ import { fileURLToPath, pathToFileURL } from 'url';
 import { getEntryMessage } from '../../config/afr-config.js';
 import { DISCORD_CLIENT_ID, DISCORD_TOKEN, GUILD_ID, RUNTIME_PROFILE } from '../../config/env.js';
 import { TEST_PLUGINS } from '../../config/plugins.js';
+import { checkGuildAccess, registerGuildAccessPolicy } from '../access-policy.js';
 import { PluginAudioService } from '../audio/plugin-audio-service.js';
 import { getQueue } from '../audio/queue-manager.js';
 import db from '../db/index.js';
@@ -376,6 +378,13 @@ export class PluginManager {
                 const { voiceChannelId, guildId, audioPath, title, requesterId, channelId } =
                     params;
 
+                const access = await checkGuildAccess(guildId);
+                if (!access) {
+                    throw new Error(
+                        `[plugins] Access denied: Guild ${guildId} is not admitted by access policy`,
+                    );
+                }
+
                 if (!this.soundboardQueues.has(voiceChannelId)) {
                     this.soundboardQueues.set(voiceChannelId, {
                         queue: [],
@@ -417,6 +426,9 @@ export class PluginManager {
                 return {
                     dispose: () => clearInterval(interval),
                 };
+            },
+            registerGuildAccessPolicy: (policy: GuildAccessPolicy): DisposalHandle => {
+                return registerGuildAccessPolicy(policy);
             },
             hasCapability: () => true,
         };
@@ -804,6 +816,13 @@ export class PluginManager {
                     const { voiceChannelId, guildId, audioPath, title, requesterId, channelId } =
                         params;
 
+                    const access = await checkGuildAccess(guildId);
+                    if (!access) {
+                        throw new Error(
+                            `[plugin:${metadata.id}] Access denied: Guild ${guildId} is not admitted by access policy`,
+                        );
+                    }
+
                     if (!this.soundboardQueues.has(voiceChannelId)) {
                         this.soundboardQueues.set(voiceChannelId, {
                             queue: [],
@@ -850,6 +869,15 @@ export class PluginManager {
                         },
                     };
                     disposalList.push(handle);
+                    return handle;
+                },
+
+                // Fail-closed guild access policy registration (requires 'installation:runtime')
+                registerGuildAccessPolicy: (policy: GuildAccessPolicy): DisposalHandle => {
+                    assertCapability('installation:runtime');
+                    const handle = registerGuildAccessPolicy(policy);
+                    disposalList.push(handle);
+                    logger.info(`[plugins:${metadata.id}] Registered GuildAccessPolicy`);
                     return handle;
                 },
             };

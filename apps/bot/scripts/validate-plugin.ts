@@ -1,6 +1,9 @@
+import { JASPER_PLUGIN_SDK_VERSION } from '@jasper/types';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { validatePluginManifest } from '../src/core/plugins/plugin-manifest.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGINS_DIR = path.resolve(__dirname, '../src/plugins');
@@ -32,19 +35,27 @@ async function validatePlugins() {
             errors.push('Missing jasper-plugin.json');
         } else {
             try {
-                const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+                const rawManifest: unknown = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
 
-                // 2. Check Manifest Schema
-                if (!manifest.id) errors.push('Manifest missing "id"');
-                if (manifest.id !== pluginId)
+                // 2. Shared Schema, SDK Range, Capabilities, and Web Config Validation
+                const validation = validatePluginManifest(
+                    rawManifest,
+                    JASPER_PLUGIN_SDK_VERSION,
+                    true,
+                );
+                if (!validation.valid) {
+                    errors.push(...validation.errors);
+                }
+
+                const manifest = rawManifest as Record<string, unknown>;
+                if (typeof manifest.id === 'string' && manifest.id !== pluginId) {
                     errors.push(
                         `Manifest ID "${manifest.id}" does not match directory name "${pluginId}"`,
                     );
-                if (!manifest.name) errors.push('Manifest missing "name"');
-                if (!manifest.version) errors.push('Manifest missing "version"');
+                }
 
                 // 3. Check Entry Files
-                if (manifest.entry) {
+                if (typeof manifest.entry === 'string' && manifest.entry.trim().length > 0) {
                     const entryPath = path.join(pluginDir, manifest.entry);
                     if (!fs.existsSync(entryPath)) {
                         // Try .ts if .js is specified (dev mode compatibility)
@@ -60,10 +71,11 @@ async function validatePlugins() {
                 }
 
                 // 4. Check Frontend Entry
-                if (manifest.web && manifest.web.entry) {
-                    const webEntryPath = path.join(pluginDir, manifest.web.entry);
+                const web = manifest.web as Record<string, unknown> | undefined;
+                if (web && typeof web.entry === 'string' && web.entry.trim().length > 0) {
+                    const webEntryPath = path.join(pluginDir, web.entry);
                     if (!fs.existsSync(webEntryPath)) {
-                        errors.push(`Web entry file "${manifest.web.entry}" not found`);
+                        errors.push(`Web entry file "${web.entry}" not found`);
                     }
                 }
             } catch {

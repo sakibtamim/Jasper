@@ -245,6 +245,41 @@ ALTER TABLE plugin_storage ADD PRIMARY KEY (plugin_name, key, installation_id);
 CREATE INDEX IF NOT EXISTS idx_plugin_storage_scope ON plugin_storage(installation_id, plugin_name, key);
 `;
 
+// --- MIGRATION 004: Hosted Tenant Hardening ---
+// Table scoping audit classification:
+// - Tenant-scoped (installation_id): plays (M003), plugin_storage (M003), plugin_meta (M004), yt_dlp_cookies (M004)
+// - Shared ephemeral caches / cell telemetry: search_cache, audio_metadata, cache_hits
+// - Legacy self-hosted OAuth only (disabled fail-closed in hosted profile): users, sessions
+
+const M004_NAME = '004_hosted_tenant_hardening';
+const M004_SQL_SQLITE = `
+CREATE TABLE IF NOT EXISTS plugin_meta_scoped (
+  plugin_id TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT 1,
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+  installation_id TEXT NOT NULL DEFAULT 'default',
+  PRIMARY KEY (plugin_id, installation_id)
+);
+INSERT OR IGNORE INTO plugin_meta_scoped (plugin_id, enabled, updated_at, installation_id)
+SELECT plugin_id, enabled, updated_at, 'default' FROM plugin_meta;
+DROP TABLE plugin_meta;
+ALTER TABLE plugin_meta_scoped RENAME TO plugin_meta;
+CREATE INDEX IF NOT EXISTS idx_plugin_meta_installation_id ON plugin_meta(installation_id, plugin_id);
+
+ALTER TABLE yt_dlp_cookies ADD COLUMN installation_id TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX IF NOT EXISTS idx_yt_dlp_cookies_installation_id ON yt_dlp_cookies(installation_id, is_active);
+`;
+
+const M004_SQL_POSTGRES = `
+ALTER TABLE plugin_meta ADD COLUMN IF NOT EXISTS installation_id TEXT NOT NULL DEFAULT 'default';
+ALTER TABLE plugin_meta DROP CONSTRAINT IF EXISTS plugin_meta_pkey;
+ALTER TABLE plugin_meta ADD PRIMARY KEY (plugin_id, installation_id);
+CREATE INDEX IF NOT EXISTS idx_plugin_meta_installation_id ON plugin_meta(installation_id, plugin_id);
+
+ALTER TABLE yt_dlp_cookies ADD COLUMN IF NOT EXISTS installation_id TEXT NOT NULL DEFAULT 'default';
+CREATE INDEX IF NOT EXISTS idx_yt_dlp_cookies_installation_id ON yt_dlp_cookies(installation_id, is_active);
+`;
+
 export const migrations: Migration[] = [
     {
         version: 1,
@@ -329,6 +364,55 @@ export const migrations: Migration[] = [
                 }
             } else {
                 await ctx.postgres!.query(M003_SQL_POSTGRES);
+            }
+        },
+    },
+    {
+        version: 4,
+        name: M004_NAME,
+        description: 'Scope plugin_meta and yt_dlp_cookies by installation_id for hosted isolation',
+        checksum: calculateChecksum(M004_NAME, M004_SQL_SQLITE, M004_SQL_POSTGRES),
+        sql: {
+            sqlite: M004_SQL_SQLITE,
+            postgres: M004_SQL_POSTGRES,
+        },
+        up: async (ctx: MigrationContext) => {
+            if (ctx.dialect === 'sqlite') {
+                const metaInfo = ctx.sqlite!.prepare('PRAGMA table_info(plugin_meta)').all() as {
+                    name: string;
+                }[];
+                if (!metaInfo.some((col) => col.name === 'installation_id')) {
+                    ctx.sqlite!.exec(`
+                        CREATE TABLE IF NOT EXISTS plugin_meta_scoped (
+                            plugin_id TEXT NOT NULL,
+                            enabled BOOLEAN NOT NULL DEFAULT 1,
+                            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                            installation_id TEXT NOT NULL DEFAULT 'default',
+                            PRIMARY KEY (plugin_id, installation_id)
+                        );
+                        INSERT OR IGNORE INTO plugin_meta_scoped (plugin_id, enabled, updated_at, installation_id)
+                        SELECT plugin_id, enabled, updated_at, 'default' FROM plugin_meta;
+                        DROP TABLE plugin_meta;
+                        ALTER TABLE plugin_meta_scoped RENAME TO plugin_meta;
+                    `);
+                }
+                ctx.sqlite!.exec(`
+                    CREATE INDEX IF NOT EXISTS idx_plugin_meta_installation_id ON plugin_meta(installation_id, plugin_id);
+                `);
+
+                const cookiesInfo = ctx
+                    .sqlite!.prepare('PRAGMA table_info(yt_dlp_cookies)')
+                    .all() as { name: string }[];
+                if (!cookiesInfo.some((col) => col.name === 'installation_id')) {
+                    ctx.sqlite!.exec(
+                        `ALTER TABLE yt_dlp_cookies ADD COLUMN installation_id TEXT NOT NULL DEFAULT 'default';`,
+                    );
+                }
+                ctx.sqlite!.exec(`
+                    CREATE INDEX IF NOT EXISTS idx_yt_dlp_cookies_installation_id ON yt_dlp_cookies(installation_id, is_active);
+                `);
+            } else {
+                await ctx.postgres!.query(M004_SQL_POSTGRES);
             }
         },
     },

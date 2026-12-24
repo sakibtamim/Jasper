@@ -15,6 +15,7 @@ import ytSearch from 'yt-search';
 
 import { getDevPrefix } from '../../utils/dev-mode.js';
 import { nowPlayingEmbed, radioEmbed } from '../../utils/embed-factory.js';
+import { checkGuildAccess } from '../access-policy.js';
 import { getCacheStorage, isCacheEnabled } from '../cache-manager.js';
 import db from '../db/index.js';
 import logger from '../logger.js';
@@ -181,6 +182,41 @@ export async function playSong(queue: Queue, customSeekSeconds: number = 0): Pro
             logger.info('[playback] Queue empty in Radio mode, fetching next song...');
             await handleRadio(queue);
         }
+        return;
+    }
+
+    // Fail-closed guild access policy enforcement before playback starts
+    const access = await checkGuildAccess(queue.guildId);
+    if (!access) {
+        logger.warn(
+            `[playback] Denied playback for guild ${queue.guildId}: installation not admitted by active GuildAccessPolicy`,
+        );
+        queue.stopping = true;
+        queue.isRadio = false;
+        queue.songs = [];
+        queue.nowPlaying = null;
+        if (queue.idleTimeout) {
+            clearTimeout(queue.idleTimeout);
+            queue.idleTimeout = null;
+        }
+        queue.player?.stop?.();
+        if (queue.worker?.client) {
+            setVoiceStatus(queue.worker.client, queue.voiceChannelId, '');
+        }
+        if (
+            queue.connection &&
+            queue.connection.state?.status !== VoiceConnectionStatus.Destroyed
+        ) {
+            try {
+                queue.connection.destroy();
+            } catch (error) {
+                logger.warn(
+                    `[playback] Failed to destroy connection after denied guild access: ${error instanceof Error ? error.message : String(error)}`,
+                );
+            }
+        }
+        deleteQueue(queue.voiceChannelId);
+        workerPool.releaseWorker(queue.voiceChannelId);
         return;
     }
 

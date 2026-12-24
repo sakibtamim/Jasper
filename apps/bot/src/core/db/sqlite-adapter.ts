@@ -47,6 +47,7 @@ interface SqliteCookieRow {
     last_used: string | null;
     created_at: string;
     updated_at: string;
+    installation_id?: string;
 }
 
 export class SqliteAdapter implements DatabaseAdapter {
@@ -70,6 +71,7 @@ export class SqliteAdapter implements DatabaseAdapter {
     async init(options?: { profile?: 'self-hosted' | 'hosted'; release?: string }): Promise<void> {
         try {
             this.db = new DatabaseSync(this.dbPath);
+            this.db.exec('PRAGMA busy_timeout = 5000');
             this.db.exec('PRAGMA journal_mode = WAL');
 
             await runMigrations({
@@ -868,26 +870,54 @@ export class SqliteAdapter implements DatabaseAdapter {
         stmt.run(thumbnail, videoId);
     }
 
-    async deletePlaysForSong(songUrl: string): Promise<void> {
+    async deletePlaysForSong(songUrl: string, installationId?: string): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
+        if (installationId) {
+            const stmt = this.db.prepare(
+                'DELETE FROM plays WHERE song_url = ? AND installation_id = ?',
+            );
+            stmt.run(songUrl, installationId);
+            return;
+        }
         const stmt = this.db.prepare('DELETE FROM plays WHERE song_url = ?');
         stmt.run(songUrl);
     }
 
-    async deletePlaysForUser(userId: string): Promise<void> {
+    async deletePlaysForUser(userId: string, installationId?: string): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
+        if (installationId) {
+            const stmt = this.db.prepare(
+                'DELETE FROM plays WHERE user_id = ? AND installation_id = ?',
+            );
+            stmt.run(userId, installationId);
+            return;
+        }
         const stmt = this.db.prepare('DELETE FROM plays WHERE user_id = ?');
         stmt.run(userId);
     }
 
-    async deletePlaysForChannel(channelId: string): Promise<void> {
+    async deletePlaysForChannel(channelId: string, installationId?: string): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
+        if (installationId) {
+            const stmt = this.db.prepare(
+                'DELETE FROM plays WHERE channel_id = ? AND installation_id = ?',
+            );
+            stmt.run(channelId, installationId);
+            return;
+        }
         const stmt = this.db.prepare('DELETE FROM plays WHERE channel_id = ?');
         stmt.run(channelId);
     }
 
-    async deletePlaysForBot(botName: string): Promise<void> {
+    async deletePlaysForBot(botName: string, installationId?: string): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
+        if (installationId) {
+            const stmt = this.db.prepare(
+                'DELETE FROM plays WHERE bot_name = ? AND installation_id = ?',
+            );
+            stmt.run(botName, installationId);
+            return;
+        }
         const stmt = this.db.prepare('DELETE FROM plays WHERE bot_name = ?');
         stmt.run(botName);
     }
@@ -954,36 +984,54 @@ export class SqliteAdapter implements DatabaseAdapter {
     }
 
     // Plugin Meta Implementation
-    async isPluginEnabled(pluginId: string): Promise<boolean | null> {
+    async isPluginEnabled(
+        pluginId: string,
+        installationId: string = 'default',
+    ): Promise<boolean | null> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('SELECT enabled FROM plugin_meta WHERE plugin_id = ?');
-        const row = stmt.get(pluginId) as { enabled: number } | undefined;
+        const stmt = this.db.prepare(
+            'SELECT enabled FROM plugin_meta WHERE plugin_id = ? AND installation_id = ?',
+        );
+        const row = stmt.get(pluginId, installationId) as { enabled: number } | undefined;
         if (!row) return null;
         return row.enabled === 1;
     }
 
-    async setPluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
+    async setPluginEnabled(
+        pluginId: string,
+        enabled: boolean,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
         const stmt = this.db.prepare(`
-      INSERT INTO plugin_meta (plugin_id, enabled, updated_at)
-      VALUES (?, ?, datetime('now'))
-      ON CONFLICT(plugin_id) DO UPDATE SET
+      INSERT INTO plugin_meta (plugin_id, enabled, installation_id, updated_at)
+      VALUES (?, ?, ?, datetime('now'))
+      ON CONFLICT(plugin_id, installation_id) DO UPDATE SET
         enabled = excluded.enabled,
         updated_at = excluded.updated_at
     `);
-        stmt.run(pluginId, enabled ? 1 : 0);
+        stmt.run(pluginId, enabled ? 1 : 0, installationId);
     }
 
-    async deletePluginMeta(pluginId: string): Promise<void> {
+    async deletePluginMeta(pluginId: string, installationId: string = 'default'): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('DELETE FROM plugin_meta WHERE plugin_id = ?');
-        stmt.run(pluginId);
+        const stmt = this.db.prepare(
+            'DELETE FROM plugin_meta WHERE plugin_id = ? AND installation_id = ?',
+        );
+        stmt.run(pluginId, installationId);
     }
 
-    async getAllPluginMeta(): Promise<Array<{ pluginId: string; enabled: boolean }>> {
+    async getAllPluginMeta(
+        installationId: string = 'default',
+    ): Promise<Array<{ pluginId: string; enabled: boolean }>> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('SELECT plugin_id, enabled FROM plugin_meta');
-        const rows = stmt.all() as unknown as { plugin_id: string; enabled: number }[];
+        const stmt = this.db.prepare(
+            'SELECT plugin_id, enabled FROM plugin_meta WHERE installation_id = ?',
+        );
+        const rows = stmt.all(installationId) as unknown as {
+            plugin_id: string;
+            enabled: number;
+        }[];
         return rows.map((row) => ({
             pluginId: row.plugin_id,
             enabled: row.enabled === 1,
@@ -991,20 +1039,26 @@ export class SqliteAdapter implements DatabaseAdapter {
     }
 
     // Cookie Repository Implementation
-    async addCookie(name: string, content: string): Promise<void> {
+    async addCookie(
+        name: string,
+        content: string,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
         const encryptedContent = encrypt(content, ENCRYPTION_KEY);
         const stmt = this.db.prepare(`
-      INSERT INTO yt_dlp_cookies (name, content, updated_at)
-      VALUES (?, ?, datetime('now'))
+      INSERT INTO yt_dlp_cookies (name, content, installation_id, updated_at)
+      VALUES (?, ?, ?, datetime('now'))
     `);
-        stmt.run(name, encryptedContent);
+        stmt.run(name, encryptedContent, installationId);
     }
 
-    async getCookies(): Promise<YtDlpCookie[]> {
+    async getCookies(installationId: string = 'default'): Promise<YtDlpCookie[]> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('SELECT * FROM yt_dlp_cookies ORDER BY created_at DESC');
-        const rows = stmt.all() as unknown as SqliteCookieRow[];
+        const stmt = this.db.prepare(
+            'SELECT * FROM yt_dlp_cookies WHERE installation_id = ? ORDER BY created_at DESC',
+        );
+        const rows = stmt.all(installationId) as unknown as SqliteCookieRow[];
         return rows.map((row) => ({
             id: row.id,
             name: row.name,
@@ -1015,13 +1069,16 @@ export class SqliteAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         }));
     }
 
-    async getCookie(id: number): Promise<YtDlpCookie | null> {
+    async getCookie(id: number, installationId: string = 'default'): Promise<YtDlpCookie | null> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('SELECT * FROM yt_dlp_cookies WHERE id = ?');
-        const row = stmt.get(id) as unknown as SqliteCookieRow | undefined;
+        const stmt = this.db.prepare(
+            'SELECT * FROM yt_dlp_cookies WHERE id = ? AND installation_id = ?',
+        );
+        const row = stmt.get(id, installationId) as unknown as SqliteCookieRow | undefined;
         if (!row) return null;
         return {
             id: row.id,
@@ -1033,12 +1090,14 @@ export class SqliteAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         };
     }
 
     async updateCookie(
         id: number,
-        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt'>>,
+        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt' | 'installationId'>>,
+        installationId: string = 'default',
     ): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
 
@@ -1073,19 +1132,27 @@ export class SqliteAdapter implements DatabaseAdapter {
         if (sets.length === 0) return;
 
         sets.push("updated_at = datetime('now')");
-        values.push(id);
+        values.push(id, installationId);
 
-        const stmt = this.db.prepare(`UPDATE yt_dlp_cookies SET ${sets.join(', ')} WHERE id = ?`);
+        const stmt = this.db.prepare(
+            `UPDATE yt_dlp_cookies SET ${sets.join(', ')} WHERE id = ? AND installation_id = ?`,
+        );
         stmt.run(...values);
     }
 
-    async deleteCookie(id: number): Promise<void> {
+    async deleteCookie(id: number, installationId: string = 'default'): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
-        const stmt = this.db.prepare('DELETE FROM yt_dlp_cookies WHERE id = ?');
-        stmt.run(id);
+        const stmt = this.db.prepare(
+            'DELETE FROM yt_dlp_cookies WHERE id = ? AND installation_id = ?',
+        );
+        stmt.run(id, installationId);
     }
 
-    async rotateCookieStats(id: number, success: boolean): Promise<void> {
+    async rotateCookieStats(
+        id: number,
+        success: boolean,
+        installationId: string = 'default',
+    ): Promise<void> {
         if (!this.db) throw new Error('Database not initialized');
         const stmt = this.db.prepare(`
       UPDATE yt_dlp_cookies 
@@ -1094,22 +1161,22 @@ export class SqliteAdapter implements DatabaseAdapter {
         failure_count = failure_count + ?,
         last_used = datetime('now'),
         updated_at = datetime('now')
-      WHERE id = ?
+      WHERE id = ? AND installation_id = ?
     `);
-        stmt.run(success ? 1 : 0, success ? 0 : 1, id);
+        stmt.run(success ? 1 : 0, success ? 0 : 1, id, installationId);
     }
 
-    async getBestCookie(): Promise<YtDlpCookie | null> {
+    async getBestCookie(installationId: string = 'default'): Promise<YtDlpCookie | null> {
         if (!this.db) throw new Error('Database not initialized');
         // Prioritize active cookies with high success rate and low failure count
         // Randomize slightly to avoid thundering herd on one cookie
         const stmt = this.db.prepare(`
       SELECT * FROM yt_dlp_cookies 
-      WHERE is_active = 1 
+      WHERE is_active = 1 AND installation_id = ?
       ORDER BY (CAST(success_count AS FLOAT) / (success_count + failure_count + 1)) DESC, last_used ASC
       LIMIT 1
     `);
-        const row = stmt.get() as unknown as SqliteCookieRow | undefined;
+        const row = stmt.get(installationId) as unknown as SqliteCookieRow | undefined;
         if (!row) return null;
         return {
             id: row.id,
@@ -1121,6 +1188,7 @@ export class SqliteAdapter implements DatabaseAdapter {
             lastUsed: row.last_used ? new Date(row.last_used) : undefined,
             createdAt: new Date(row.created_at),
             updatedAt: new Date(row.updated_at),
+            installationId: row.installation_id ?? 'default',
         };
     }
 }
