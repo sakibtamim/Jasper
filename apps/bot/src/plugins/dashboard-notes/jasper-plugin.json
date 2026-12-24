@@ -26,7 +26,8 @@
             {
                 "id": "notes-page",
                 "path": "/plugins/dashboard-notes",
-                "component": "NotesPage"
+                "component": "NotesPage",
+                "title": "Dashboard Notes"
             }
         ]
     }

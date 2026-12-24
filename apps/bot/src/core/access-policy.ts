@@ -1,4 +1,9 @@
-import { GuildAccessPolicy, GuildInstallationContext, InstallationState } from '@jasper/types';
+import {
+    DisposalHandle,
+    GuildAccessPolicy,
+    GuildInstallationContext,
+    InstallationState,
+} from '@jasper/types';
 
 import { JASPER_WEIGHT } from '../config/afr-config.js';
 import logger from './logger.js';
@@ -264,6 +269,24 @@ export function resetGuildAccessPolicy(): void {
 }
 
 /**
+ * Registers a GuildAccessPolicy and returns an idempotent DisposalHandle that
+ * restores the default LocalGuildAccessPolicy if this policy is still active.
+ */
+export function registerGuildAccessPolicy(policy: GuildAccessPolicy): DisposalHandle {
+    setGuildAccessPolicy(policy);
+    let disposed = false;
+    return {
+        dispose: () => {
+            if (disposed) return;
+            disposed = true;
+            if (activePolicy === policy) {
+                resetGuildAccessPolicy();
+            }
+        },
+    };
+}
+
+/**
  * Convenience helper to verify access and return admitted installation context.
  * Returns null if the guild has no installation, is not admitted, or has expired admission.
  */
@@ -285,5 +308,6 @@ export default {
     getGuildAccessPolicy,
     setGuildAccessPolicy,
     resetGuildAccessPolicy,
+    registerGuildAccessPolicy,
     checkGuildAccess,
 };

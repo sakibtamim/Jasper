@@ -1,5 +1,11 @@
 import { FastifyPluginAsync } from 'fastify';
 
+import { RUNTIME_PROFILE } from '../../config/env.js';
+
+/**
+ * Runtime workload telemetry routes for single-cell v1.
+ * Multi-shard lease/drain state is deferred; status reports honest single-cell process liveness.
+ */
 const workloadRoutes: FastifyPluginAsync = async (fastify) => {
     const workloadAuthConfig = {
         auth: {
@@ -27,6 +33,9 @@ const workloadRoutes: FastifyPluginAsync = async (fastify) => {
         async (_request, _reply) => {
             return {
                 status: 'active',
+                mode: 'single-cell',
+                runtimeProfile: RUNTIME_PROFILE,
+                uptime: process.uptime(),
                 timestamp: new Date().toISOString(),
             };
         },

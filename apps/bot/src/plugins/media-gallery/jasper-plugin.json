@@ -11,11 +11,12 @@
                 "id": "gallery-widget",
                 "slot": "dashboard:main",
                 "component": "GalleryWidget",
-                "priority": 10
+                "order": 10
             }
         ],
         "pages": [
             {
+                "id": "media-gallery-page",
                 "path": "/plugins/media-gallery",
                 "component": "GalleryPage",
                 "title": "Media Gallery"

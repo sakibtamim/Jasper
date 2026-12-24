@@ -47,13 +47,15 @@ const operatorRoutes: FastifyPluginAsync = async (fastify) => {
         return { stats: globalStats };
     });
 
-    // 4. Operator drain command
-    fastify.post('/api/operator/drain', { config: staffAuthConfig }, async (_request, _reply) => {
-        return {
-            success: true,
-            message: 'Drain signal acknowledged',
+    // 4. Operator drain command (deferred in single-cell v1; returns honest 501)
+    fastify.post('/api/operator/drain', { config: staffAuthConfig }, async (_request, reply) => {
+        return reply.code(501).send({
+            error: 'Not Implemented',
+            message:
+                'Graceful cell drain is deferred in single-cell v1 runtime; drain orchestration is not wired.',
+            runtimeProfile: RUNTIME_PROFILE,
             timestamp: new Date().toISOString(),
-        };
+        });
     });
 };
 
