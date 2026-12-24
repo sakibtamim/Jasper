@@ -28,7 +28,8 @@
             {
                 "id": "soundboard-page",
                 "path": "/plugins/soundboard",
-                "component": "SoundboardPage"
+                "component": "SoundboardPage",
+                "title": "Soundboard"
             }
         ]
     }

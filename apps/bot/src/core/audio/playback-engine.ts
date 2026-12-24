@@ -15,6 +15,7 @@ import ytSearch from 'yt-search';
 
 import { getDevPrefix } from '../../utils/dev-mode.js';
 import { nowPlayingEmbed, radioEmbed } from '../../utils/embed-factory.js';
+import { checkGuildAccess } from '../access-policy.js';
 import { getCacheStorage, isCacheEnabled } from '../cache-manager.js';
 import db from '../db/index.js';
 import logger from '../logger.js';
@@ -181,6 +182,15 @@ export async function playSong(queue: Queue, customSeekSeconds: number = 0): Pro
             logger.info('[playback] Queue empty in Radio mode, fetching next song...');
             await handleRadio(queue);
         }
+        return;
+    }
+
+    // Fail-closed guild access policy enforcement before playback starts
+    const access = await checkGuildAccess(queue.guildId);
+    if (!access) {
+        logger.warn(
+            `[playback] Denied playback for guild ${queue.guildId}: installation not admitted by active GuildAccessPolicy`,
+        );
         return;
     }
 
