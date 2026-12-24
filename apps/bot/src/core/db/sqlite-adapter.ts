@@ -70,6 +70,7 @@ export class SqliteAdapter implements DatabaseAdapter {
     async init(options?: { profile?: 'self-hosted' | 'hosted'; release?: string }): Promise<void> {
         try {
             this.db = new DatabaseSync(this.dbPath);
+            this.db.exec('PRAGMA busy_timeout = 5000');
             this.db.exec('PRAGMA journal_mode = WAL');
 
             await runMigrations({
