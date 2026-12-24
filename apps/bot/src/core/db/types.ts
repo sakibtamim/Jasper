@@ -156,10 +156,10 @@ export interface IDevToolsRepository {
     ): Promise<{ entries: AudioMetadata[]; total: number }>;
     deleteAudioCacheEntry(videoId: string): Promise<void>;
     updateAudioThumbnail(videoId: string, thumbnail: string): Promise<void>;
-    deletePlaysForSong(songUrl: string): Promise<void>;
-    deletePlaysForUser(userId: string): Promise<void>;
-    deletePlaysForChannel(channelId: string): Promise<void>;
-    deletePlaysForBot(botName: string): Promise<void>;
+    deletePlaysForSong(songUrl: string, installationId?: string): Promise<void>;
+    deletePlaysForUser(userId: string, installationId?: string): Promise<void>;
+    deletePlaysForChannel(channelId: string, installationId?: string): Promise<void>;
+    deletePlaysForBot(botName: string, installationId?: string): Promise<void>;
 }
 
 export interface IPluginRepository {
@@ -179,10 +179,12 @@ export interface IPluginRepository {
 }
 
 export interface IPluginMetaRepository {
-    isPluginEnabled(pluginId: string): Promise<boolean | null>;
-    setPluginEnabled(pluginId: string, enabled: boolean): Promise<void>;
-    deletePluginMeta(pluginId: string): Promise<void>;
-    getAllPluginMeta(): Promise<Array<{ pluginId: string; enabled: boolean }>>;
+    isPluginEnabled(pluginId: string, installationId?: string): Promise<boolean | null>;
+    setPluginEnabled(pluginId: string, enabled: boolean, installationId?: string): Promise<void>;
+    deletePluginMeta(pluginId: string, installationId?: string): Promise<void>;
+    getAllPluginMeta(
+        installationId?: string,
+    ): Promise<Array<{ pluginId: string; enabled: boolean }>>;
 }
 
 export interface YtDlpCookie {
@@ -195,19 +197,21 @@ export interface YtDlpCookie {
     lastUsed?: Date;
     createdAt: Date;
     updatedAt: Date;
+    installationId?: string;
 }
 
 export interface ICookieRepository {
-    addCookie(name: string, content: string): Promise<void>;
-    getCookies(): Promise<YtDlpCookie[]>;
-    getCookie(id: number): Promise<YtDlpCookie | null>;
+    addCookie(name: string, content: string, installationId?: string): Promise<void>;
+    getCookies(installationId?: string): Promise<YtDlpCookie[]>;
+    getCookie(id: number, installationId?: string): Promise<YtDlpCookie | null>;
     updateCookie(
         id: number,
-        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt'>>,
+        updates: Partial<Omit<YtDlpCookie, 'id' | 'createdAt' | 'updatedAt' | 'installationId'>>,
+        installationId?: string,
     ): Promise<void>;
-    deleteCookie(id: number): Promise<void>;
-    rotateCookieStats(id: number, success: boolean): Promise<void>;
-    getBestCookie(): Promise<YtDlpCookie | null>;
+    deleteCookie(id: number, installationId?: string): Promise<void>;
+    rotateCookieStats(id: number, success: boolean, installationId?: string): Promise<void>;
+    getBestCookie(installationId?: string): Promise<YtDlpCookie | null>;
 }
 
 export interface DatabaseAdapter

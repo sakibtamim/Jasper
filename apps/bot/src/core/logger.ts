@@ -1,22 +1,35 @@
+import {
+    FASTIFY_LOGGER_REDACT_PATHS,
+    REDACTED,
+    redactString,
+    redactValue,
+    withFastifyLoggerRedaction,
+} from '../utils/log-redactor.js';
+
 export interface LogEntry {
     level: string;
     timestamp: string;
     module?: string;
     message: string;
+    meta?: Record<string, unknown>;
 }
 
 export interface LogOptions {
     suppressOnWebUI?: boolean;
+    meta?: Record<string, unknown>;
 }
 
 const logBuffer: LogEntry[] = [];
 const MAX_LOGS = 50;
 
 function addLog(level: string, msg: string, options: LogOptions = {}) {
+    const safeMsg = redactString(msg);
+    const safeMeta = options.meta ? redactValue(options.meta) : undefined;
+
     // Parse module from message if present (e.g. "[workerpool] ...")
-    const moduleMatch = msg.match(/^\[([a-zA-Z0-9_-]+)\]\s*(.*)/);
+    const moduleMatch = safeMsg.match(/^\[([a-zA-Z0-9_-]+)\]\s*(.*)/);
     let module: string | undefined;
-    let message = msg;
+    let message = safeMsg;
 
     if (moduleMatch) {
         module = moduleMatch[1];
@@ -28,10 +41,12 @@ function addLog(level: string, msg: string, options: LogOptions = {}) {
         timestamp: new Date().toISOString(),
         module,
         message,
+        ...(safeMeta ? { meta: safeMeta } : {}),
     };
 
     // Keep console output as string for terminal readability
-    const consoleMsg = `[${level.toUpperCase()}] ${entry.timestamp} - ${msg}`;
+    const metaSuffix = safeMeta ? ` ${JSON.stringify(safeMeta)}` : '';
+    const consoleMsg = `[${level.toUpperCase()}] ${entry.timestamp} - ${safeMsg}${metaSuffix}`;
 
     console.log(consoleMsg);
 
@@ -54,5 +69,17 @@ const chalkLike = {
 export function getRecentLogs(): LogEntry[] {
     return logBuffer;
 }
+
+export function clearRecentLogs(): void {
+    logBuffer.length = 0;
+}
+
+export {
+    FASTIFY_LOGGER_REDACT_PATHS,
+    REDACTED,
+    redactString,
+    redactValue,
+    withFastifyLoggerRedaction,
+};
 
 export default chalkLike;

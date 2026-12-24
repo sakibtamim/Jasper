@@ -29,8 +29,8 @@ describe('Database Migrations & Runner', () => {
                 release: 'v1.0.0',
             });
 
-            expect(result.applied).toHaveLength(3);
-            expect(result.applied.map((m) => m.version)).toEqual([1, 2, 3]);
+            expect(result.applied).toHaveLength(4);
+            expect(result.applied.map((m) => m.version)).toEqual([1, 2, 3, 4]);
 
             // Verify schema_migrations ledger rows
             const rows = db
@@ -44,7 +44,7 @@ describe('Database Migrations & Runner', () => {
                 release: string | null;
             }[];
 
-            expect(rows).toHaveLength(3);
+            expect(rows).toHaveLength(4);
             expect(rows[0].version).toBe(1);
             expect(rows[0].name).toBe('001_baseline_schema');
             expect(rows[0].release).toBe('v1.0.0');
@@ -57,6 +57,10 @@ describe('Database Migrations & Runner', () => {
             expect(rows[2].version).toBe(3);
             expect(rows[2].name).toBe('003_installation_id_and_parity');
             expect(rows[2].checksum).toBe(migrations[2].checksum);
+
+            expect(rows[3].version).toBe(4);
+            expect(rows[3].name).toBe('004_hosted_tenant_hardening');
+            expect(rows[3].checksum).toBe(migrations[3].checksum);
 
             // Verify schema_migration_lock is unlocked
             const lockRow = db
@@ -72,7 +76,7 @@ describe('Database Migrations & Runner', () => {
                 sqliteDb: db,
                 profile: 'self-hosted',
             });
-            expect(initialResult.applied).toHaveLength(3);
+            expect(initialResult.applied).toHaveLength(4);
 
             const secondResult = await runner.run({
                 dialect: 'sqlite',
@@ -80,7 +84,7 @@ describe('Database Migrations & Runner', () => {
                 profile: 'self-hosted',
             });
             expect(secondResult.applied).toHaveLength(0);
-            expect(secondResult.verifiedCount).toBe(3);
+            expect(secondResult.verifiedCount).toBe(4);
             expect(secondResult.pendingCount).toBe(0);
         });
     });
@@ -220,7 +224,7 @@ describe('Database Migrations & Runner', () => {
             });
 
             expect(hostedResult.applied).toHaveLength(0);
-            expect(hostedResult.verifiedCount).toBe(3);
+            expect(hostedResult.verifiedCount).toBe(4);
             expect(hostedResult.pendingCount).toBe(0);
         });
     });
@@ -287,7 +291,7 @@ describe('Database Migrations & Runner', () => {
                 VALUES ('soundboard', 'theme', 'dark');
             `);
 
-            // Now run full migration suite including migration 003
+            // Now run full migration suite including migrations 003 and 004
             const fullRunner = new MigrationRunner();
             const upgradeResult = await fullRunner.run({
                 dialect: 'sqlite',
@@ -295,8 +299,7 @@ describe('Database Migrations & Runner', () => {
                 profile: 'self-hosted',
             });
 
-            expect(upgradeResult.applied).toHaveLength(1);
-            expect(upgradeResult.applied[0].version).toBe(3);
+            expect(upgradeResult.applied.map((m) => m.version)).toEqual([3, 4]);
 
             // Check that existing play and plugin data are intact
             const play = testDb
@@ -316,6 +319,94 @@ describe('Database Migrations & Runner', () => {
             expect(pluginData.key).toBe('theme');
             expect(pluginData.value).toBe('dark');
             expect(pluginData.installation_id).toBe('default');
+        });
+
+        it('should have composite primary key on plugin_meta and installation_id on yt_dlp_cookies', () => {
+            const metaInfo = db.prepare('PRAGMA table_info(plugin_meta)').all() as {
+                name: string;
+                pk: number;
+            }[];
+            const metaPk = metaInfo
+                .filter((col) => col.pk > 0)
+                .sort((a, b) => a.pk - b.pk)
+                .map((c) => c.name);
+            expect(metaPk).toEqual(['plugin_id', 'installation_id']);
+
+            const metaIndexes = db.prepare('PRAGMA index_list(plugin_meta)').all() as {
+                name: string;
+            }[];
+            expect(metaIndexes.map((idx) => idx.name)).toContain('idx_plugin_meta_installation_id');
+
+            const cookieInfo = db.prepare('PRAGMA table_info(yt_dlp_cookies)').all() as {
+                name: string;
+            }[];
+            expect(cookieInfo.map((col) => col.name)).toContain('installation_id');
+
+            const cookieIndexes = db.prepare('PRAGMA index_list(yt_dlp_cookies)').all() as {
+                name: string;
+            }[];
+            expect(cookieIndexes.map((idx) => idx.name)).toContain(
+                'idx_yt_dlp_cookies_installation_id',
+            );
+        });
+
+        it('preserves existing plugin_meta and yt_dlp_cookies data with default scope on migration 004', async () => {
+            const testDb = new DatabaseSync(':memory:');
+
+            // Apply migrations 1..3 only
+            const partialRunner = new MigrationRunner([
+                migrations[0],
+                migrations[1],
+                migrations[2],
+            ]);
+            await partialRunner.run({
+                dialect: 'sqlite',
+                sqliteDb: testDb,
+                profile: 'self-hosted',
+            });
+
+            testDb.exec(`
+                INSERT INTO plugin_meta (plugin_id, enabled)
+                VALUES ('garage-band', 1);
+
+                INSERT INTO yt_dlp_cookies (name, content, is_active)
+                VALUES ('legacy-cookie', 'encrypted-payload', 1);
+            `);
+
+            // Upgrade to migration 004
+            const fullRunner = new MigrationRunner();
+            const upgradeResult = await fullRunner.run({
+                dialect: 'sqlite',
+                sqliteDb: testDb,
+                profile: 'self-hosted',
+            });
+
+            expect(upgradeResult.applied).toHaveLength(1);
+            expect(upgradeResult.applied[0].version).toBe(4);
+            expect(upgradeResult.applied[0].name).toBe('004_hosted_tenant_hardening');
+
+            const metaRow = testDb
+                .prepare('SELECT plugin_id, enabled, installation_id FROM plugin_meta')
+                .get() as { plugin_id: string; enabled: number; installation_id: string };
+            expect(metaRow).toEqual({
+                plugin_id: 'garage-band',
+                enabled: 1,
+                installation_id: 'default',
+            });
+
+            const cookieRow = testDb
+                .prepare('SELECT name, content, installation_id FROM yt_dlp_cookies')
+                .get() as { name: string; content: string; installation_id: string };
+            expect(cookieRow).toEqual({
+                name: 'legacy-cookie',
+                content: 'encrypted-payload',
+                installation_id: 'default',
+            });
+
+            // Verify migration 004 up() is idempotent if re-executed on an already upgraded DB
+            await expect(
+                migrations[3].up({ dialect: 'sqlite', sqlite: testDb }),
+            ).resolves.toBeUndefined();
         });
     });
 
@@ -353,6 +444,20 @@ describe('Database Migrations & Runner', () => {
             expect(migrations[2].sql.postgres).toContain(
                 'PRIMARY KEY (plugin_name, key, installation_id)',
             );
+
+            // Migration 4: plugin_meta & yt_dlp_cookies installation_id scoping
+            expect(migrations[3].name).toBe('004_hosted_tenant_hardening');
+            expect(migrations[3].sql.postgres).toContain(
+                "ALTER TABLE plugin_meta ADD COLUMN IF NOT EXISTS installation_id TEXT NOT NULL DEFAULT 'default'",
+            );
+            expect(migrations[3].sql.postgres).toContain(
+                'PRIMARY KEY (plugin_id, installation_id)',
+            );
+            expect(migrations[3].sql.postgres).toContain('idx_plugin_meta_installation_id');
+            expect(migrations[3].sql.postgres).toContain(
+                "ALTER TABLE yt_dlp_cookies ADD COLUMN IF NOT EXISTS installation_id TEXT NOT NULL DEFAULT 'default'",
+            );
+            expect(migrations[3].sql.postgres).toContain('idx_yt_dlp_cookies_installation_id');
         });
     });
 });

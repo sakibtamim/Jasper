@@ -16,7 +16,7 @@ import {
 import { getCacheStats } from '../core/cache-manager.js';
 import db from '../core/db/index.js';
 import { HealthAggregator, defaultHealthAggregator } from '../core/health/index.js';
-import logger, { getRecentLogs } from '../core/logger.js';
+import logger, { getRecentLogs, withFastifyLoggerRedaction } from '../core/logger.js';
 import musicPlayer from '../core/music-player.js';
 import hookManager from '../core/plugins/hook-manager.js';
 import pluginManager from '../core/plugins/plugin-manager.js';
@@ -76,7 +76,7 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
         }
     }
 
-    const app = fastify(options.fastifyOptions ?? { logger: false });
+    const app = fastify(withFastifyLoggerRedaction(options.fastifyOptions));
 
     // 1. Install Hosted Safety Guard (throws on forbidden route registrations in hosted mode)
     app.register(hostedGuardPlugin, { profile });

@@ -19,16 +19,22 @@ export class ReadOnlyCoreDataAccessor implements CoreDataAccessor {
         return await db.getGlobalStats();
     }
 
-    async isPluginEnabled(pluginId: string): Promise<boolean | null> {
-        return await db.isPluginEnabled(pluginId);
+    async isPluginEnabled(pluginId: string, installationId?: string): Promise<boolean | null> {
+        return await db.isPluginEnabled(pluginId, installationId);
     }
 
-    async setPluginEnabled(pluginId: string, enabled: boolean): Promise<void> {
-        return await db.setPluginEnabled(pluginId, enabled);
+    async setPluginEnabled(
+        pluginId: string,
+        enabled: boolean,
+        installationId?: string,
+    ): Promise<void> {
+        return await db.setPluginEnabled(pluginId, enabled, installationId);
     }
 
-    async getAllPluginMeta(): Promise<Array<{ pluginId: string; enabled: boolean }>> {
-        return await db.getAllPluginMeta();
+    async getAllPluginMeta(
+        installationId?: string,
+    ): Promise<Array<{ pluginId: string; enabled: boolean }>> {
+        return await db.getAllPluginMeta(installationId);
     }
 }
 
