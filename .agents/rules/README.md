@@ -10,9 +10,9 @@ Welcome! This directory contains the consolidated workspace guidelines for Jaspe
 
 - [Project Overview](overview.md) - Tech stack, codebase structure, architecture details, and project roadmap.
 - [Development Standards](development.md) - Guardrails, TypeScript guidelines, code styles, and common workflows.
-- [Code Review Guidelines](code-review.md) - PR delay rules, review fetching commands, and comment address guidelines.
 - [Plugin Development](plugins.md) - Manifest format, sandbox boundaries, and security rules for plugin development.
 - [Issue Workflow](workflow.md) - Onboarding rules, GitHub issue lifecycle, templates, and execution protocols.
+- **Git, Worktrees, and PR Operations**: Managed via `/git-worktree-ops` (from `agyis-harness`); use the `agyis-harness` `code-review` skill for delta code reviews.
 
 ## ⚡ Core Agent Directives
 

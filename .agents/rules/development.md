@@ -6,7 +6,7 @@ trigger: always_on
 
 ## 🛡️ Guardrails & Safety First
 
-1. **Branching Strategy**: **NEVER** commit directly to `main` or `master`. Always create feature (`feat/`), bugfix (`fix/`), or chore (`chore/`) branches.
+1. **Branching & Worktree Strategy**: **NEVER** commit directly to `main` or `master`. Always create feature (`feat/`), bugfix (`fix/`), or chore (`chore/`) branches and manage git/worktree/PR operations via `/git-worktree-ops` (and delta code reviews via the `agyis-harness` `code-review` skill).
 2. **Environment & Sync**: Run `git status` to ensure a clean slate before any commits. Propose gitignoring newly discovered temporary files instead of committing them.
 3. **Dependencies & CVEs**: Do not install packages without approval. Run `pnpm audit` before upgrades/additions to check for vulnerability alerts.
 4. **Shell Portability**: Prefer PATH-based discovery for `pnpm`. Verify active package manager and runtime versions on startup using `pnpm -v && node -v`.
