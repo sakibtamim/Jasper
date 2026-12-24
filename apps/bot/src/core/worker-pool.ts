@@ -85,9 +85,7 @@ function waitWithCancellation(ms: number, generation: number): Promise<boolean> 
             resolve(generation === loginGeneration);
         };
         const timer = setTimeout(finish, ms);
-        if (typeof timer.unref === 'function') {
-            timer.unref();
-        }
+        // Keep startup retry timers referenced so Node does not exit 0 during backoff
         pendingRetryTimers.add(timer);
         pendingDelayResolvers.add(finish);
     });
@@ -144,8 +142,8 @@ async function ensureEventsLoaded(client: Client, workerName: string): Promise<v
     if (eventsLoadedClients.has(client)) {
         return;
     }
-    eventsLoadedClients.add(client);
     await loadEvents(client, workerName);
+    eventsLoadedClients.add(client);
 }
 
 async function destroyClientSafely(client: Client, workerName: string): Promise<void> {
@@ -197,7 +195,13 @@ async function attemptClientLogin(
     }
 
     const activeClient = worker.client;
-    await ensureEventsLoaded(activeClient, worker.name);
+    try {
+        await ensureEventsLoaded(activeClient, worker.name);
+    } catch (error) {
+        // loadEvents() may have attached partial listeners before rejecting; rebuild on next retry
+        loginAttemptedClients.add(activeClient);
+        throw error;
+    }
     if (generation !== loginGeneration) {
         return false;
     }

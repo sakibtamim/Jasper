@@ -131,5 +131,13 @@ process.on('unhandledRejection', (reason, promise) => {
 })().catch(async (error: unknown) => {
     const err = error instanceof Error ? error : new Error(String(error));
     logger.error(`[core] Fatal startup error: ${err.stack || err.message}`);
-    await handleGracefulExit('startupFailure', err);
+    try {
+        await handleGracefulExit('startupFailure', err);
+    } catch (exitError: unknown) {
+        const exitErr = exitError instanceof Error ? exitError : new Error(String(exitError));
+        logger.error(
+            `[core] Graceful startup failure exit failed: ${exitErr.stack || exitErr.message}`,
+        );
+        process.exit(1);
+    }
 });
