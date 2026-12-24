@@ -172,14 +172,18 @@ describe('Hosted Route Safety Guard & Single-Cell Operator/Workload Routes', () 
     });
 
     it('startServer awaits server.ready() before assertHostedRouteSafety so async forbidden plugins fail closed', async () => {
-        // Build an unready self-hosted server containing ONLY async forbidden auth routes
-        // (no synchronous legacy dashboard routes) so inspecting before ready() would miss them.
+        // Build an unready self-hosted server with an async plugin registering /api/auth/login
+        // (no synchronous legacy dashboard routes, and no OAuth env dependency) so inspecting
+        // before ready() would miss the forbidden route.
         const unreadyAuthApp = buildServer({
             profile: 'self-hosted',
-            enableLegacyAuth: true,
+            enableLegacyAuth: false,
             enableLegacyDashboard: false,
             enableDevtools: false,
             enablePluginManagement: false,
+        });
+        unreadyAuthApp.register(async (instance) => {
+            instance.get('/api/auth/login', async () => ({ ok: true }));
         });
         const authListenSpy = vi
             .spyOn(unreadyAuthApp, 'listen')
@@ -189,7 +193,7 @@ describe('Hosted Route Safety Guard & Single-Cell Operator/Workload Routes', () 
             // Prove that before ready(), async plugin routes are not yet materialized
             expect(() => assertHostedRouteSafety(unreadyAuthApp, 'hosted')).not.toThrow();
 
-            // startServer must call ready() first and catch the forbidden async /api/auth/* routes
+            // startServer must call ready() first and catch the forbidden async /api/auth/* route
             await expect(
                 startServer({ profile: 'hosted', serverInstance: unreadyAuthApp }),
             ).rejects.toThrow(/Hosted startup validation failed:.*legacy \/api\/auth\/\*/);
