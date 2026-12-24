@@ -46,6 +46,7 @@ export type {
     ChangeEvent,
     FormEvent,
     MouseEvent,
+    TouchEvent,
     KeyboardEvent,
     FocusEvent,
     HTMLAttributes,
