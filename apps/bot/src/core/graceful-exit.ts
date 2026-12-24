@@ -29,10 +29,12 @@ export async function handleGracefulExit(reason: string, error?: Error): Promise
         logger.error(`[gracefulexit] Error details: ${error.stack || error.message}`);
     }
 
-    // 1. Announce shutdown if configured
-    await sendAnnouncement(
-        '🛑 **Jasper System Shutdown Initiated**\nGoing offline for maintenance or restart. All active queues will be cleared.',
-    );
+    // 1. Announce shutdown if configured (skip waiting 10s when startup itself failed)
+    if (reason !== 'startupFailure') {
+        await sendAnnouncement(
+            '🛑 **Jasper System Shutdown Initiated**\nGoing offline for maintenance or restart. All active queues will be cleared.',
+        );
+    }
 
     // 2. Clear all queues and connections
     try {

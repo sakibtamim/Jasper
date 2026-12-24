@@ -57,7 +57,7 @@ process.on('unhandledRejection', (reason, promise) => {
         logger.error('[core] No controller bot found! Check configuration.');
         process.exit(1);
     }
-    const client = controllerWorker.client;
+    let client = controllerWorker.client;
 
     // 3. Setup Controller (Commands & Events)
     client.commands = new Collection();
@@ -85,8 +85,9 @@ process.on('unhandledRejection', (reason, promise) => {
         }
     }
 
-    // 4. Login all bots
+    // 4. Login all bots (re-read controller client in case retries rebuilt it)
     await workerPool.loginBots();
+    client = workerPool.getController()?.client ?? client;
 
     // 5. Initialize cache system (if enabled)
     await initializeCache();
@@ -127,4 +128,16 @@ process.on('unhandledRejection', (reason, promise) => {
 
     // 8. Start Web UI Server
     await startServer();
-})();
+})().catch(async (error: unknown) => {
+    const err = error instanceof Error ? error : new Error(String(error));
+    logger.error(`[core] Fatal startup error: ${err.stack || err.message}`);
+    try {
+        await handleGracefulExit('startupFailure', err);
+    } catch (exitError: unknown) {
+        const exitErr = exitError instanceof Error ? exitError : new Error(String(exitError));
+        logger.error(
+            `[core] Graceful startup failure exit failed: ${exitErr.stack || exitErr.message}`,
+        );
+        process.exit(1);
+    }
+});
