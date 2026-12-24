@@ -22,6 +22,36 @@ export interface LogOptions {
 const logBuffer: LogEntry[] = [];
 const MAX_LOGS = 50;
 
+function safeStringifyMeta(meta: Record<string, unknown>): string {
+    try {
+        return redactString(
+            JSON.stringify(meta, (_key, val: unknown) =>
+                typeof val === 'bigint' ? val.toString() : val,
+            ),
+        );
+    } catch {
+        try {
+            const seen = new WeakSet<object>();
+            return redactString(
+                JSON.stringify(meta, (_key, val: unknown) => {
+                    if (typeof val === 'bigint') {
+                        return val.toString();
+                    }
+                    if (typeof val === 'object' && val !== null) {
+                        if (seen.has(val)) {
+                            return '[Circular]';
+                        }
+                        seen.add(val);
+                    }
+                    return val;
+                }),
+            );
+        } catch {
+            return '"[Unserializable metadata]"';
+        }
+    }
+}
+
 function addLog(level: string, msg: string, options: LogOptions = {}) {
     const safeMsg = redactString(msg);
     const safeMeta = options.meta ? redactValue(options.meta) : undefined;
@@ -45,7 +75,7 @@ function addLog(level: string, msg: string, options: LogOptions = {}) {
     };
 
     // Keep console output as string for terminal readability
-    const metaSuffix = safeMeta ? ` ${JSON.stringify(safeMeta)}` : '';
+    const metaSuffix = safeMeta ? ` ${safeStringifyMeta(safeMeta)}` : '';
     const consoleMsg = `[${level.toUpperCase()}] ${entry.timestamp} - ${safeMsg}${metaSuffix}`;
 
     console.log(consoleMsg);

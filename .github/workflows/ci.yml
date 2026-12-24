@@ -73,6 +73,9 @@ jobs:
             - name: Lint monorepo
               run: pnpm run lint
 
+            - name: Build @jasper/types
+              run: pnpm --filter @jasper/types run build
+
             - name: Validate bot plugins
               run: pnpm --filter jasper-bot run plugin:validate
 

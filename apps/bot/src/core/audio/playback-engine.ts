@@ -191,6 +191,32 @@ export async function playSong(queue: Queue, customSeekSeconds: number = 0): Pro
         logger.warn(
             `[playback] Denied playback for guild ${queue.guildId}: installation not admitted by active GuildAccessPolicy`,
         );
+        queue.stopping = true;
+        queue.isRadio = false;
+        queue.songs = [];
+        queue.nowPlaying = null;
+        if (queue.idleTimeout) {
+            clearTimeout(queue.idleTimeout);
+            queue.idleTimeout = null;
+        }
+        queue.player?.stop?.();
+        if (queue.worker?.client) {
+            setVoiceStatus(queue.worker.client, queue.voiceChannelId, '');
+        }
+        if (
+            queue.connection &&
+            queue.connection.state?.status !== VoiceConnectionStatus.Destroyed
+        ) {
+            try {
+                queue.connection.destroy();
+            } catch (error) {
+                logger.warn(
+                    `[playback] Failed to destroy connection after denied guild access: ${error instanceof Error ? error.message : String(error)}`,
+                );
+            }
+        }
+        deleteQueue(queue.voiceChannelId);
+        workerPool.releaseWorker(queue.voiceChannelId);
         return;
     }
 

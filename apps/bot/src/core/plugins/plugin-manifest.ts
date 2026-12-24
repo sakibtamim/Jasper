@@ -63,25 +63,25 @@ export function validatePluginManifest(
     }
 
     // 4. SDK Range / Jasper Version Compatibility
-    if (
-        manifest.sdkVersion !== undefined &&
-        (typeof manifest.sdkVersion !== 'string' || manifest.sdkVersion.trim().length === 0)
-    ) {
-        errors.push("Field 'sdkVersion' must be a non-empty semver range string");
-    }
-    if (
-        manifest.jasperVersion !== undefined &&
-        (typeof manifest.jasperVersion !== 'string' || manifest.jasperVersion.trim().length === 0)
-    ) {
-        errors.push("Field 'jasperVersion' must be a non-empty semver range string");
-    }
+    const versionFields: ReadonlyArray<readonly ['sdkVersion' | 'jasperVersion', unknown]> = [
+        ['sdkVersion', manifest.sdkVersion],
+        ['jasperVersion', manifest.jasperVersion],
+    ];
 
-    const sdkRange = manifest.sdkVersion || manifest.jasperVersion;
-    if (sdkRange) {
-        if (typeof sdkRange !== 'string' || !semver.validRange(sdkRange)) {
-            errors.push(`Invalid semver range in 'sdkVersion': '${sdkRange}'`);
-        } else if (coreVersion && !semver.satisfies(coreVersion, sdkRange)) {
-            const errorMsg = `Plugin requires SDK version range '${sdkRange}', but core version is '${coreVersion}'`;
+    for (const [fieldName, rawRange] of versionFields) {
+        if (rawRange === undefined) {
+            continue;
+        }
+        if (typeof rawRange !== 'string' || rawRange.trim().length === 0) {
+            errors.push(`Field '${fieldName}' must be a non-empty semver range string`);
+            continue;
+        }
+        if (!semver.validRange(rawRange)) {
+            errors.push(`Invalid semver range in '${fieldName}': '${rawRange}'`);
+            continue;
+        }
+        if (coreVersion && !semver.satisfies(coreVersion, rawRange)) {
+            const errorMsg = `Plugin requires SDK version range '${rawRange}' (${fieldName}), but core version is '${coreVersion}'`;
             if (strict) {
                 errors.push(errorMsg);
             } else {

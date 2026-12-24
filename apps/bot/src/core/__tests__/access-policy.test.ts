@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+    FailClosedGuildAccessPolicy,
     HostedAdmissionGrant,
     HostedGuildAccessPolicy,
     HostedInstallationProvider,
@@ -8,6 +9,7 @@ import {
     LocalGuildAccessPolicy,
     checkGuildAccess,
     getGuildAccessPolicy,
+    registerGuildAccessPolicy,
     resetGuildAccessPolicy,
     setGuildAccessPolicy,
 } from '../access-policy.js';
@@ -252,11 +254,23 @@ describe('HostedGuildAccessPolicy (Contract Tests)', () => {
 });
 
 describe('Policy Registry & checkGuildAccess helper', () => {
+    const originalRuntimeProfile = process.env.RUNTIME_PROFILE;
+
     beforeEach(() => {
+        delete process.env.RUNTIME_PROFILE;
         resetGuildAccessPolicy();
     });
 
-    it('defaults to LocalGuildAccessPolicy', () => {
+    afterEach(() => {
+        if (originalRuntimeProfile === undefined) {
+            delete process.env.RUNTIME_PROFILE;
+        } else {
+            process.env.RUNTIME_PROFILE = originalRuntimeProfile;
+        }
+        resetGuildAccessPolicy();
+    });
+
+    it('defaults to LocalGuildAccessPolicy in self-hosted profile', () => {
         const policy = getGuildAccessPolicy();
         expect(policy).toBeInstanceOf(LocalGuildAccessPolicy);
     });
@@ -279,5 +293,38 @@ describe('Policy Registry & checkGuildAccess helper', () => {
         const ctx = await checkGuildAccess('valid-guild');
         expect(ctx).not.toBeNull();
         expect(ctx?.guildId).toBe('valid-guild');
+    });
+
+    it('fails closed on reset and disposal in hosted profile instead of reverting to LocalGuildAccessPolicy', async () => {
+        process.env.RUNTIME_PROFILE = 'hosted';
+
+        // Reset in hosted profile installs FailClosedGuildAccessPolicy
+        resetGuildAccessPolicy();
+        const hostedDefault = getGuildAccessPolicy();
+        expect(hostedDefault).toBeInstanceOf(FailClosedGuildAccessPolicy);
+        expect(await checkGuildAccess('any-guild')).toBeNull();
+        expect(
+            hostedDefault.mayStartWork({
+                guildId: 'any-guild',
+                installationId: 'inst-1',
+                state: 'active',
+                admissionRevision: 1,
+                admissionExpiresAt: new Date(Date.now() + 60_000),
+                configRevision: 1,
+                enabledWorkerIds: new Set(['Jasper']),
+                enabledPluginIds: new Set(),
+                jasperWeight: 0.5,
+            }),
+        ).toBe(false);
+
+        // Register a temporary admitting policy and dispose it -> must fail closed in hosted profile
+        const adapterPolicy = new LocalGuildAccessPolicy({ allowedGuildIds: ['guild-admitted'] });
+        const handle = registerGuildAccessPolicy(adapterPolicy);
+        expect(await checkGuildAccess('guild-admitted')).not.toBeNull();
+
+        handle.dispose();
+        expect(getGuildAccessPolicy()).toBeInstanceOf(FailClosedGuildAccessPolicy);
+        expect(await checkGuildAccess('guild-admitted')).toBeNull();
+        expect(await checkGuildAccess('other-guild')).toBeNull();
     });
 });

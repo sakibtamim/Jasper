@@ -20,7 +20,7 @@
         "plugin:list": "tsx scripts/plugin-list.ts",
         "plugin:enable": "tsx scripts/plugin-enable.ts",
         "plugin:disable": "tsx scripts/plugin-disable.ts",
-        "plugin:validate": "tsx scripts/validate-plugin.ts",
+        "plugin:validate": "pnpm --filter @jasper/types run build && tsx scripts/validate-plugin.ts",
         "plugin:export": "tsx scripts/export-plugin.ts",
         "plugin:import": "tsx scripts/import-plugin.ts",
         "plugin:link": "tsx scripts/plugin-link.ts",

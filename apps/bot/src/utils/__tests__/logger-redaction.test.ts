@@ -11,6 +11,11 @@ describe('Logger Secret Redaction', () => {
         'GhIjKl',
         'abcdefghijklmnopqrstuvwxyz0123456',
     ].join('.');
+    const FAKE_O_PREFIX_DISCORD_TOKEN = [
+        'OTk4ODc3NjY1NTQ0MzMyMjEx',
+        'XyZaBc',
+        '0123456789abcdefghijklmnopqrs',
+    ].join('.');
     const FAKE_WORKER_TOKEN = 'worker-secret-token-value-998877';
     const FAKE_ENCRYPTION_KEY = 'enc-key-0123456789abcdef0123456789abcdef';
     const FAKE_HMAC_SECRET = 'hmac-super-secret-value-445566';
@@ -75,6 +80,47 @@ describe('Logger Secret Redaction', () => {
                 '[playback] Now playing in 123456789012345678: Never Gonna Give You Up (https://youtube.com/watch?v=dQw4w9WgXcQ) via Bot Jasper';
             expect(redactString(benign)).toBe(benign);
         });
+
+        it('redacts O-prefix Discord bot tokens and standalone, hyphenated, and key-variant secret names', () => {
+            const raw = [
+                `bot=${FAKE_O_PREFIX_DISCORD_TOKEN}`,
+                'token=standalone-token-val',
+                'secret=standalone-secret-val',
+                'api-token=hyphenated-api-token',
+                'client-secret="quoted-client-secret"',
+                'api_key=snake-api-key',
+                'apiKey=camel-api-key',
+                'private_key=snake-private-key',
+                'privateKey="quoted-private-key"',
+                'signing_key=snake-signing-key',
+                'signingKey=camel-signing-key',
+            ].join('\n');
+
+            const redacted = redactString(raw);
+
+            expect(redacted).not.toContain(FAKE_O_PREFIX_DISCORD_TOKEN);
+            expect(redacted).not.toContain('standalone-token-val');
+            expect(redacted).not.toContain('standalone-secret-val');
+            expect(redacted).not.toContain('hyphenated-api-token');
+            expect(redacted).not.toContain('quoted-client-secret');
+            expect(redacted).not.toContain('snake-api-key');
+            expect(redacted).not.toContain('camel-api-key');
+            expect(redacted).not.toContain('snake-private-key');
+            expect(redacted).not.toContain('quoted-private-key');
+            expect(redacted).not.toContain('snake-signing-key');
+            expect(redacted).not.toContain('camel-signing-key');
+
+            expect(redacted).toContain(`token=${REDACTED}`);
+            expect(redacted).toContain(`secret=${REDACTED}`);
+            expect(redacted).toContain(`api-token=${REDACTED}`);
+            expect(redacted).toContain(`client-secret="${REDACTED}"`);
+            expect(redacted).toContain(`api_key=${REDACTED}`);
+            expect(redacted).toContain(`apiKey=${REDACTED}`);
+            expect(redacted).toContain(`private_key=${REDACTED}`);
+            expect(redacted).toContain(`privateKey="${REDACTED}"`);
+            expect(redacted).toContain(`signing_key=${REDACTED}`);
+            expect(redacted).toContain(`signingKey=${REDACTED}`);
+        });
     });
 
     describe('redactValue', () => {
@@ -129,6 +175,24 @@ describe('Logger Secret Redaction', () => {
             );
             expect(redacted.self).toBe('[Circular]');
         });
+
+        it('preserves shared non-circular DAG object and array references without false [Circular] markers', () => {
+            const sharedObj = { guildId: 'guild-dag', token: FAKE_WORKER_TOKEN };
+            const sharedArr = [`api_key=secret-in-array`, 'visible-item'];
+            const payload = {
+                first: sharedObj,
+                second: sharedObj,
+                arrOne: sharedArr,
+                arrTwo: sharedArr,
+            };
+
+            const redacted = redactValue(payload);
+
+            expect(redacted.first).toEqual({ guildId: 'guild-dag', token: REDACTED });
+            expect(redacted.second).toEqual({ guildId: 'guild-dag', token: REDACTED });
+            expect(redacted.arrOne).toEqual([`api_key=${REDACTED}`, 'visible-item']);
+            expect(redacted.arrTwo).toEqual([`api_key=${REDACTED}`, 'visible-item']);
+        });
     });
 
     describe('core logger integration', () => {
@@ -166,6 +230,51 @@ describe('Logger Secret Redaction', () => {
                 RUNTIME_HMAC_SECRET: REDACTED,
                 guildId: 'guild-safe-1',
             });
+        });
+
+        it('does not crash when logging BigInt, circular non-plain objects, or throwing toJSON metadata', () => {
+            class CircularNonPlain {
+                public label = 'custom-node';
+                public self?: CircularNonPlain;
+            }
+            const circularInstance = new CircularNonPlain();
+            circularInstance.self = circularInstance;
+
+            const throwingToJson = {
+                toJSON() {
+                    throw new Error('toJSON boom');
+                },
+            };
+
+            expect(() => {
+                logger.info('[diag] BigInt metadata', {
+                    meta: {
+                        guildId: 'guild-bigint',
+                        snowflake: 12345678901234567890n,
+                    },
+                });
+            }).not.toThrow();
+
+            expect(() => {
+                logger.info('[diag] Circular non-plain metadata', {
+                    meta: {
+                        node: circularInstance,
+                    },
+                });
+            }).not.toThrow();
+
+            expect(() => {
+                logger.info('[diag] Throwing toJSON metadata', {
+                    meta: {
+                        broken: throwingToJson,
+                    },
+                });
+            }).not.toThrow();
+
+            expect(consoleSpy).toHaveBeenCalledTimes(3);
+            expect(String(consoleSpy.mock.calls[0][0])).toContain('12345678901234567890');
+            expect(String(consoleSpy.mock.calls[1][0])).toContain('[Circular]');
+            expect(String(consoleSpy.mock.calls[2][0])).toContain('[Unserializable metadata]');
         });
     });
 

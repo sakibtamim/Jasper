@@ -41,7 +41,7 @@ export function isSensitiveKey(key: string): boolean {
 // String redaction patterns ordered from most specific structured tokens to generic key/value pairs.
 const POSTGRES_URL_PATTERN = /\b(postgres(?:ql)?:\/\/)([^:@\s/]+):([^@\s/]+)@/gi;
 const DISCORD_BOT_TOKEN_PATTERN =
-    /\b[MN][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b/g;
+    /\b[MNO][A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,40}\b/g;
 const DISCORD_MFA_TOKEN_PATTERN = /\bmfa\.[A-Za-z0-9_-]{80,}\b/g;
 
 const QUOTED_AUTH_HEADER_PATTERN =
@@ -57,13 +57,13 @@ const HEADER_COOKIE_PATTERN = /(\b(?:set-)?cookie\s*:\s*)([^\r\n}]+)/gi;
 const EQUALS_COOKIE_PATTERN = /(\b(?:set-)?cookie\s*=\s*)([^\s,;'"`}\]]+)/gi;
 
 const NAMED_SECRET_KEYS =
-    '(?:[a-z0-9_-]*_(?:token|secret)|(?:access|refresh|bot|api|auth|session|csrf|bearer|discord)token|clientsecret|encryption_?key|runtime_?hmac_?secret|hmac_?secret|cookie_?secret|x-jasper-signature|password|passwd)';
+    '(?:(?:[a-z0-9_-]*[_-])?(?:token|secret|password)|(?:[a-z0-9_-]*)(?:access|refresh|bot|api|auth|session|csrf|bearer|discord|client|cookie|hmac|oauth|jwt|webhook|worker|master|db|user|raw)(?:token|secret|password)|(?:[a-z0-9_-]*[_-])?(?:api|private|encryption|signing|master)[_-]?key|x-(?:jasper-)?signature|passwd|pwd)';
 const QUOTED_NAMED_SECRET_PATTERN = new RegExp(
-    `(["']?${NAMED_SECRET_KEYS}["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\2).)*)\\2`,
+    `(?<![a-zA-Z0-9_-])(["']?${NAMED_SECRET_KEYS}["']?\\s*[:=]\\s*)(["'])((?:\\\\.|(?!\\2).)*)\\2`,
     'gi',
 );
 const UNQUOTED_NAMED_SECRET_PATTERN = new RegExp(
-    `(\\b${NAMED_SECRET_KEYS}\\s*[:=]\\s*)([^\\s&;,'"\`}\\]]+)`,
+    `(?<![a-zA-Z0-9_-])(${NAMED_SECRET_KEYS}\\s*[:=]\\s*)([^\\s&;,'"\`}\\]]+)`,
     'gi',
 );
 
@@ -119,7 +119,11 @@ function redactInternal(value: unknown, seen: WeakSet<object>): unknown {
 
     if (Array.isArray(value)) {
         seen.add(value);
-        return value.map((item) => redactInternal(item, seen));
+        try {
+            return value.map((item) => redactInternal(item, seen));
+        } finally {
+            seen.delete(value);
+        }
     }
 
     if (!isPlainObject(value)) {
@@ -128,15 +132,19 @@ function redactInternal(value: unknown, seen: WeakSet<object>): unknown {
     }
 
     seen.add(value);
-    const result: Record<string, unknown> = {};
-    for (const [key, entryValue] of Object.entries(value)) {
-        if (isSensitiveKey(key)) {
-            result[key] = REDACTED;
-        } else {
-            result[key] = redactInternal(entryValue, seen);
+    try {
+        const result: Record<string, unknown> = {};
+        for (const [key, entryValue] of Object.entries(value)) {
+            if (isSensitiveKey(key)) {
+                result[key] = REDACTED;
+            } else {
+                result[key] = redactInternal(entryValue, seen);
+            }
         }
+        return result;
+    } finally {
+        seen.delete(value);
     }
-    return result;
 }
 
 export function redactValue<T>(value: T): T {

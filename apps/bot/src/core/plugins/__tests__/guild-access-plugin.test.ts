@@ -1,3 +1,4 @@
+import { VoiceConnectionStatus } from '@discordjs/voice';
 import {
     DisposalHandle,
     GuildAccessPolicy,
@@ -11,12 +12,15 @@ import { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+    FailClosedGuildAccessPolicy,
     LocalGuildAccessPolicy,
     checkGuildAccess,
     getGuildAccessPolicy,
     resetGuildAccessPolicy,
 } from '../../access-policy.js';
 import { playSong } from '../../audio/playback-engine.js';
+import { getQueue, setQueue } from '../../audio/queue-manager.js';
+import workerPool from '../../worker-pool.js';
 import hookManager from '../hook-manager.js';
 import { PluginManager } from '../plugin-manager.js';
 import { validatePluginManifest } from '../plugin-manifest.js';
@@ -303,6 +307,143 @@ describe('PluginContext GuildAccessPolicy & Strict Manifest Validation', () => {
 
             expect(getGuildAccessPolicy()).toBeInstanceOf(LocalGuildAccessPolicy);
         });
+
+        it('fails closed on plugin unload and failed onLoad rollback when RUNTIME_PROFILE is hosted', async () => {
+            const prevProfile = process.env.RUNTIME_PROFILE;
+            process.env.RUNTIME_PROFILE = 'hosted';
+            resetGuildAccessPolicy();
+
+            try {
+                expect(getGuildAccessPolicy()).toBeInstanceOf(FailClosedGuildAccessPolicy);
+                expect(await checkGuildAccess('guild-allowed')).toBeNull();
+
+                const policy = createAllowlistPolicy(new Set(['guild-allowed']));
+                const hostedAdapter: Plugin = {
+                    name: 'hosted-adapter-unload',
+                    version: '1.0.0',
+                    onLoad: async (context) => {
+                        context.registerGuildAccessPolicy(policy);
+                    },
+                    onUnload: vi.fn(),
+                };
+                const metadata: PluginManifest = {
+                    id: 'hosted-adapter-unload',
+                    name: 'Hosted Adapter Unload',
+                    version: '1.0.0',
+                    capabilities: ['installation:runtime'],
+                };
+
+                await pluginManager.registerPlugin(hostedAdapter, metadata, '/tmp/hosted-adapter');
+                expect(await checkGuildAccess('guild-allowed')).not.toBeNull();
+
+                // Unloading the adapter must fail closed, NOT revert to LocalGuildAccessPolicy
+                await pluginManager.unloadPlugin('hosted-adapter-unload');
+                expect(getGuildAccessPolicy()).toBeInstanceOf(FailClosedGuildAccessPolicy);
+                expect(await checkGuildAccess('guild-allowed')).toBeNull();
+
+                // A failing onLoad rollback must also fail closed in hosted profile
+                const failingAdapter: Plugin = {
+                    name: 'hosted-adapter-fail',
+                    version: '1.0.0',
+                    onLoad: async (context) => {
+                        context.registerGuildAccessPolicy(policy);
+                        throw new Error('Hosted adapter boot error');
+                    },
+                    onUnload: vi.fn(),
+                };
+                await expect(
+                    pluginManager.registerPlugin(
+                        failingAdapter,
+                        {
+                            id: 'hosted-adapter-fail',
+                            name: 'Hosted Adapter Fail',
+                            version: '1.0.0',
+                            capabilities: ['installation:runtime'],
+                        },
+                        '/tmp/hosted-adapter-fail',
+                    ),
+                ).rejects.toThrow('Hosted adapter boot error');
+
+                expect(getGuildAccessPolicy()).toBeInstanceOf(FailClosedGuildAccessPolicy);
+                expect(await checkGuildAccess('guild-allowed')).toBeNull();
+            } finally {
+                if (prevProfile === undefined) {
+                    delete process.env.RUNTIME_PROFILE;
+                } else {
+                    process.env.RUNTIME_PROFILE = prevProfile;
+                }
+                resetGuildAccessPolicy();
+            }
+        });
+
+        it('cleans up queue, destroys voice connection, and releases worker when playSong denies guild access', async () => {
+            const policy = createAllowlistPolicy(new Set(['guild-allowed']));
+            const prePlaySpy = vi.fn();
+            hookManager.register('PRE_MUSIC_PLAY', prePlaySpy);
+
+            const adapterPlugin: Plugin = {
+                name: 'cleanup-adapter',
+                version: '1.0.0',
+                onLoad: async (context) => {
+                    context.registerGuildAccessPolicy(policy);
+                },
+                onUnload: vi.fn(),
+            };
+            await pluginManager.registerPlugin(
+                adapterPlugin,
+                {
+                    id: 'cleanup-adapter',
+                    name: 'Cleanup Adapter',
+                    version: '1.0.0',
+                    capabilities: ['installation:runtime'],
+                },
+                '/tmp/cleanup-adapter',
+            );
+
+            const mockPlayerStop = vi.fn();
+            const mockConnectionDestroy = vi.fn();
+            const idleTimeout = setTimeout(() => {}, 60_000);
+            const song = {
+                title: 'Revoked Track',
+                url: 'https://example.com/revoked.mp3',
+                durationInSec: 180,
+                requestedBy: 'user-1',
+                requesterId: 'user-1',
+            };
+
+            const deniedQueue = {
+                voiceChannelId: 'vc-cleanup-denied',
+                guildId: 'guild-revoked',
+                textChannel: null,
+                songs: [song],
+                nowPlaying: song,
+                autoplay: false,
+                isRadio: true,
+                idleTimeout,
+                stopping: false,
+                player: { stop: mockPlayerStop },
+                connection: {
+                    state: { status: VoiceConnectionStatus.Ready },
+                    destroy: mockConnectionDestroy,
+                },
+            } as unknown as Queue;
+
+            setQueue('vc-cleanup-denied', deniedQueue);
+            expect(getQueue('vc-cleanup-denied')).toBe(deniedQueue);
+
+            await playSong(deniedQueue);
+
+            expect(prePlaySpy).not.toHaveBeenCalled();
+            expect(deniedQueue.songs).toEqual([]);
+            expect(deniedQueue.nowPlaying).toBeNull();
+            expect(deniedQueue.stopping).toBe(true);
+            expect(deniedQueue.isRadio).toBe(false);
+            expect(deniedQueue.idleTimeout).toBeNull();
+            expect(mockPlayerStop).toHaveBeenCalledTimes(1);
+            expect(mockConnectionDestroy).toHaveBeenCalledTimes(1);
+            expect(getQueue('vc-cleanup-denied')).toBeUndefined();
+            expect(workerPool.releaseWorker).toHaveBeenCalledWith('vc-cleanup-denied');
+        });
     });
 
     describe('Tightened manifest validation', () => {
@@ -389,6 +530,68 @@ describe('PluginContext GuildAccessPolicy & Strict Manifest Validation', () => {
 
             expect(result.valid).toBe(true);
             expect(result.errors).toHaveLength(0);
+        });
+
+        it('validates sdkVersion and jasperVersion independently when both are defined', () => {
+            const badJasperRange = validatePluginManifest(
+                {
+                    id: 'dual-version-invalid',
+                    name: 'Dual Version Invalid',
+                    version: '1.0.0',
+                    sdkVersion: '^1.0.0',
+                    jasperVersion: 'not-a-valid-range',
+                },
+                '1.0.0',
+                true,
+            );
+
+            expect(badJasperRange.valid).toBe(false);
+            expect(
+                badJasperRange.errors.some((e) =>
+                    e.includes("Invalid semver range in 'jasperVersion'"),
+                ),
+            ).toBe(true);
+
+            const incompatibleJasperRange = validatePluginManifest(
+                {
+                    id: 'dual-version-incompatible',
+                    name: 'Dual Version Incompatible',
+                    version: '1.0.0',
+                    sdkVersion: '^1.0.0',
+                    jasperVersion: '^2.0.0',
+                },
+                '1.0.0',
+                true,
+            );
+
+            expect(incompatibleJasperRange.valid).toBe(false);
+            expect(
+                incompatibleJasperRange.errors.some(
+                    (e) => e.includes("'^2.0.0'") && e.includes('jasperVersion'),
+                ),
+            ).toBe(true);
+
+            const bothInvalid = validatePluginManifest(
+                {
+                    id: 'dual-version-both-bad',
+                    name: 'Dual Version Both Bad',
+                    version: '1.0.0',
+                    sdkVersion: 'bad-sdk',
+                    jasperVersion: 'bad-jasper',
+                },
+                '1.0.0',
+                true,
+            );
+
+            expect(bothInvalid.valid).toBe(false);
+            expect(
+                bothInvalid.errors.some((e) => e.includes("Invalid semver range in 'sdkVersion'")),
+            ).toBe(true);
+            expect(
+                bothInvalid.errors.some((e) =>
+                    e.includes("Invalid semver range in 'jasperVersion'"),
+                ),
+            ).toBe(true);
         });
     });
 });

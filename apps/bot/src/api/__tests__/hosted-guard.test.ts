@@ -6,7 +6,7 @@ import hostedGuardPlugin, {
     extractRouteUrlsFromPrintRoutes,
     isForbiddenHostedRoute,
 } from '../hosted-guard.js';
-import { buildServer } from '../server.js';
+import { buildServer, startServer } from '../server.js';
 
 vi.mock('../../core/db/index.js', () => ({
     default: {
@@ -169,5 +169,70 @@ describe('Hosted Route Safety Guard & Single-Cell Operator/Workload Routes', () 
         expect(() => {
             toggleApp.post('/api/plugins/:pluginId/toggle', async () => ({}));
         }).toThrow(/customer plugin toggle/);
+    });
+
+    it('startServer awaits server.ready() before assertHostedRouteSafety so async forbidden plugins fail closed', async () => {
+        // Build an unready self-hosted server containing ONLY async forbidden auth routes
+        // (no synchronous legacy dashboard routes) so inspecting before ready() would miss them.
+        const unreadyAuthApp = buildServer({
+            profile: 'self-hosted',
+            enableLegacyAuth: true,
+            enableLegacyDashboard: false,
+            enableDevtools: false,
+            enablePluginManagement: false,
+        });
+        const authListenSpy = vi
+            .spyOn(unreadyAuthApp, 'listen')
+            .mockResolvedValue('http://0.0.0.0:0');
+
+        try {
+            // Prove that before ready(), async plugin routes are not yet materialized
+            expect(() => assertHostedRouteSafety(unreadyAuthApp, 'hosted')).not.toThrow();
+
+            // startServer must call ready() first and catch the forbidden async /api/auth/* routes
+            await expect(
+                startServer({ profile: 'hosted', serverInstance: unreadyAuthApp }),
+            ).rejects.toThrow(/Hosted startup validation failed:.*legacy \/api\/auth\/\*/);
+            expect(authListenSpy).not.toHaveBeenCalled();
+        } finally {
+            await unreadyAuthApp.close();
+        }
+
+        const unreadyPluginMgmtApp = buildServer({
+            profile: 'self-hosted',
+            enableLegacyAuth: false,
+            enableLegacyDashboard: false,
+            enableDevtools: false,
+            enablePluginManagement: true,
+        });
+        const pluginMgmtListenSpy = vi
+            .spyOn(unreadyPluginMgmtApp, 'listen')
+            .mockResolvedValue('http://0.0.0.0:0');
+
+        try {
+            expect(() => assertHostedRouteSafety(unreadyPluginMgmtApp, 'hosted')).not.toThrow();
+            await expect(
+                startServer({ profile: 'hosted', serverInstance: unreadyPluginMgmtApp }),
+            ).rejects.toThrow(/Hosted startup validation failed:.*customer plugin/);
+            expect(pluginMgmtListenSpy).not.toHaveBeenCalled();
+        } finally {
+            await unreadyPluginMgmtApp.close();
+        }
+
+        // Clean hosted server boots through ready() + assertHostedRouteSafety cleanly without binding a real socket
+        const cleanHostedApp = buildServer({
+            profile: 'hosted',
+            workloadTokens: [TEST_WORKLOAD_TOKEN],
+            operatorTokens: [TEST_OPERATOR_TOKEN],
+        });
+        vi.spyOn(cleanHostedApp, 'listen').mockResolvedValue('http://0.0.0.0:0');
+
+        try {
+            await expect(
+                startServer({ profile: 'hosted', serverInstance: cleanHostedApp }),
+            ).resolves.toBeUndefined();
+        } finally {
+            await cleanHostedApp.close();
+        }
     });
 });

@@ -575,12 +575,16 @@ export function buildServer(options: ServerOptions = {}): FastifyInstance {
 
 export const server = buildServer();
 
-export async function startServer(options?: ServerOptions) {
+export async function startServer(options?: ServerOptions & { serverInstance?: FastifyInstance }) {
     const profile = options?.profile ?? RUNTIME_PROFILE;
+    const targetServer = options?.serverInstance ?? server;
     logger.info(`[webui] Starting server on port ${PORT} with profile "${profile}"...`);
 
+    // Materialize async route plugins before asserting hosted route safety
+    await targetServer.ready();
+
     // Pre-listen assertion of hosted route safety (fails closed if legacy admin/devtools/auth are present)
-    assertHostedRouteSafety(server, profile);
+    assertHostedRouteSafety(targetServer, profile);
 
     if (!PORT) {
         logger.warn('[webui] PORT is not set or 0, skipping server start.');
@@ -588,7 +592,7 @@ export async function startServer(options?: ServerOptions) {
     }
 
     try {
-        await server.listen({ port: PORT, host: '0.0.0.0' });
+        await targetServer.listen({ port: PORT, host: '0.0.0.0' });
         logger.info(`[webui] Backend API server running at http://localhost:${PORT}`);
         if (isDevelopment) {
             logger.info(`[webui] React Dashboard: http://localhost:5173 (Vite dev server)`);
@@ -601,7 +605,7 @@ export async function startServer(options?: ServerOptions) {
         }
 
         // Hook: SERVER_READY
-        await hookManager.trigger('SERVER_READY', { server });
+        await hookManager.trigger('SERVER_READY', { server: targetServer });
     } catch (err) {
         logger.error(`[webui] Failed to start server: ${err}`);
         process.exit(1);

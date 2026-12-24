@@ -3,9 +3,11 @@ import {
     GuildAccessPolicy,
     GuildInstallationContext,
     InstallationState,
+    RuntimeProfile,
 } from '@jasper/types';
 
 import { JASPER_WEIGHT } from '../config/afr-config.js';
+import { getRuntimeProfile } from '../config/env.js';
 import logger from './logger.js';
 import workerPool from './worker-pool.js';
 
@@ -253,8 +255,32 @@ export class HostedGuildAccessPolicy implements GuildAccessPolicy {
     }
 }
 
+/**
+ * Fail-closed GuildAccessPolicy used as the default/reset policy in the 'hosted'
+ * runtime profile whenever no runtime adapter policy is registered (or after one
+ * is disposed/unloaded). Denies all guilds until an authoritative policy is registered.
+ */
+export class FailClosedGuildAccessPolicy implements GuildAccessPolicy {
+    async resolve(_guildId: string): Promise<GuildInstallationContext | null> {
+        return null;
+    }
+
+    mayStartWork(_context: GuildInstallationContext): boolean {
+        return false;
+    }
+}
+
+export function createDefaultGuildAccessPolicy(
+    profile: RuntimeProfile = getRuntimeProfile(),
+): GuildAccessPolicy {
+    if (profile === 'hosted') {
+        return new FailClosedGuildAccessPolicy();
+    }
+    return new LocalGuildAccessPolicy();
+}
+
 // Active policy registry
-let activePolicy: GuildAccessPolicy = new LocalGuildAccessPolicy();
+let activePolicy: GuildAccessPolicy = createDefaultGuildAccessPolicy();
 
 export function getGuildAccessPolicy(): GuildAccessPolicy {
     return activePolicy;
@@ -264,13 +290,15 @@ export function setGuildAccessPolicy(policy: GuildAccessPolicy): void {
     activePolicy = policy;
 }
 
-export function resetGuildAccessPolicy(): void {
-    activePolicy = new LocalGuildAccessPolicy();
+export function resetGuildAccessPolicy(profile?: RuntimeProfile): void {
+    activePolicy = createDefaultGuildAccessPolicy(profile);
 }
 
 /**
  * Registers a GuildAccessPolicy and returns an idempotent DisposalHandle that
- * restores the default LocalGuildAccessPolicy if this policy is still active.
+ * restores the profile-appropriate default policy (FailClosedGuildAccessPolicy
+ * in 'hosted' profile, LocalGuildAccessPolicy in 'self-hosted' profile) if this
+ * policy is still active.
  */
 export function registerGuildAccessPolicy(policy: GuildAccessPolicy): DisposalHandle {
     setGuildAccessPolicy(policy);
@@ -305,6 +333,8 @@ export async function checkGuildAccess(
 export default {
     LocalGuildAccessPolicy,
     HostedGuildAccessPolicy,
+    FailClosedGuildAccessPolicy,
+    createDefaultGuildAccessPolicy,
     getGuildAccessPolicy,
     setGuildAccessPolicy,
     resetGuildAccessPolicy,
